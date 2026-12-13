@@ -2581,7 +2581,7 @@ ExprResult Sema::BuildLambdaExpr(SourceLocation StartLoc,
   }
   // Diagnose lambda captures that occur exclusively within contract statements
   // within the lambda.
-  CheckLambdaCapturesForContracts(Lambda);
+  CheckLambdaCapturesForContracts(LSI);
 
   return MaybeBindToTemporary(Lambda);
 }

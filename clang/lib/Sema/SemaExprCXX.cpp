@@ -1364,7 +1364,11 @@ bool Sema::CheckCXXThisCapture(SourceLocation Loc, const bool Explicit,
             dyn_cast<CapturingScopeInfo>(FunctionScopes[idx])) {
       if (CSI->CXXThisCaptureIndex != 0) {
         // 'this' is already being captured; there isn't anything more to do.
-        CSI->Captures[CSI->CXXThisCaptureIndex - 1].markUsed(BuildAndDiagnose);
+        Capture &Cap = CSI->Captures[CSI->CXXThisCaptureIndex - 1];
+        Cap.markUsed(BuildAndDiagnose);
+        if (BuildAndDiagnose && !isUnevaluatedContext())
+          if (auto *LSI = dyn_cast<LambdaScopeInfo>(CSI))
+            recordLambdaCaptureContractUse(LSI, Cap, Loc);
         break;
       }
       LambdaScopeInfo *LSI = dyn_cast<LambdaScopeInfo>(CSI);
@@ -1478,6 +1482,9 @@ bool Sema::CheckCXXThisCapture(SourceLocation Loc, const bool Explicit,
 
     bool isNested = idx < MaxFunctionScopesIndex;
     CSI->addThisCapture(isNested, Loc, CaptureType, CaptureByCopy);
+    if (!isUnevaluatedContext())
+      if (auto *LSI = dyn_cast<LambdaScopeInfo>(CSI))
+        recordLambdaCaptureContractUse(LSI, LSI->getCXXThisCapture(), Loc);
     if (CSI->isInContract())
       CrossedContract = true;
   }
@@ -7883,8 +7890,12 @@ static void CheckIfAnyEnclosingLambdasMustCaptureAnyPotentialCaptures(
     //   };
     // }
     if (CurrentLSI->isVariableExprMarkedAsNonODRUsed(VarExpr) &&
-        !IsFullExprInstantiationDependent)
+        !IsFullExprInstantiationDependent) {
+      if (S.getLangOpts().Contracts)
+        if (auto *VD = dyn_cast<VarDecl>(Var))
+          S.recordNonOdrUseLocalConstantForContracts(VD, VarExpr->getExprLoc());
       return;
+    }
 
     // A result name has no underlying variable and is never a constant
     // expression.

@@ -20613,9 +20613,12 @@ static bool captureInLambda(LambdaScopeInfo *LSI, ValueDecl *Var,
   }
 
   // Add the capture.
-  if (BuildAndDiagnose)
+  if (BuildAndDiagnose) {
     LSI->addCapture(Var, /*isBlock=*/false, ByRef, RefersToCapturedVariable,
                     Loc, EllipsisLoc, CaptureType, ShouldConstify, Invalid);
+    if (!Invalid && !S.isUnevaluatedContext())
+      S.recordLambdaCaptureContractUse(LSI, LSI->Captures.back(), Loc);
+  }
 
   return !Invalid;
 }
@@ -20882,7 +20885,11 @@ bool Sema::tryCaptureVariable(ValueDecl *Var, SourceLocation ExprLoc,
     // Check whether we've already captured it.
     if (isVariableAlreadyCapturedInScopeInfo(CSI, Var, Nested, CaptureType,
                                              DeclRefType)) {
-      CSI->getCapture(Var).markUsed(BuildAndDiagnose);
+      Capture &Cap = CSI->getCapture(Var);
+      Cap.markUsed(BuildAndDiagnose);
+      if (BuildAndDiagnose && !isUnevaluatedContext())
+        if (auto *LSI = dyn_cast<LambdaScopeInfo>(CSI))
+          recordLambdaCaptureContractUse(LSI, Cap, ExprLoc);
       break;
     }
 
@@ -21765,8 +21772,15 @@ static void DoMarkVarDeclReferenced(
 
   // If we already know this isn't an odr-use, there's nothing more to do.
   if (DeclRefExpr *DRE = dyn_cast_or_null<DeclRefExpr>(E))
-    if (DRE->isNonOdrUse())
+    if (DRE->isNonOdrUse()) {
+      if (SemaRef.getLangOpts().Contracts &&
+          (DRE->isNonOdrUse() == NOUR_Constant ||
+           DRE->isNonOdrUse() == NOUR_Discarded) &&
+          OdrUse != OdrUseContext::None &&
+          OdrUse != OdrUseContext::FormallyOdrUsed)
+        SemaRef.recordNonOdrUseLocalConstantForContracts(Var, Loc);
       return;
+    }
   if (MemberExpr *ME = dyn_cast_or_null<MemberExpr>(E))
     if (ME->isNonOdrUse())
       return;
@@ -21788,9 +21802,11 @@ static void DoMarkVarDeclReferenced(
   case OdrUseContext::Used:
     // If we might later find that this expression isn't actually an odr-use,
     // delay the marking.
-    if (E && Var->isUsableInConstantExpressions(SemaRef.Context))
+    if (E && Var->isUsableInConstantExpressions(SemaRef.Context)) {
+      if (SemaRef.getLangOpts().Contracts)
+        SemaRef.recordNonOdrUseLocalConstantForContracts(Var, Loc);
       SemaRef.MaybeODRUseExprs.insert(E);
-    else
+    } else
       MarkVarDeclODRUsed(Var, Loc, SemaRef);
     break;
 

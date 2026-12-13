@@ -3449,7 +3449,12 @@ public:
   void CheckPostconditionParamsOnRedecl(FunctionDecl *OldDecl,
                                         FunctionDecl *NewDecl);
 
-  void CheckLambdaCapturesForContracts(LambdaExpr *LE);
+  void CheckLambdaCapturesForContracts(const sema::LambdaScopeInfo *LSI);
+  void recordLambdaCaptureContractUse(sema::LambdaScopeInfo *LSI,
+                                      sema::Capture &Cap,
+                                      SourceLocation UsageLoc);
+  void recordNonOdrUseLocalConstantForContracts(VarDecl *Var,
+                                                SourceLocation Loc);
 
   /// Perform semantic analysis for a contract specifier on the specified
   /// function. For function templates, these checks should be performed with

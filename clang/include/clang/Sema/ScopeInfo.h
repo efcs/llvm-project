@@ -640,6 +640,16 @@ class Capture {
   LLVM_PREFERRED_TYPE(bool)
   unsigned Invalid : 1;
 
+  /// Whether this capture has been referenced outside all contract assertions
+  /// of its owning lambda.
+  LLVM_PREFERRED_TYPE(bool)
+  unsigned UsedOutsideContract : 1;
+
+  /// Whether this capture has been referenced inside a contract assertion of
+  /// its owning lambda.
+  LLVM_PREFERRED_TYPE(bool)
+  unsigned UsedInContract : 1;
+
 public:
   Capture(ValueDecl *Var, bool Block, bool ByRef, bool IsNested,
           SourceLocation Loc, SourceLocation EllipsisLoc, QualType CaptureType,
@@ -650,7 +660,7 @@ public:
                                                : Cap_ByCopy),
         Nested(IsNested), CapturesThis(false), ODRUsed(false),
         NonODRUsed(false), CapturedAcrossContract(AcrossContract),
-        Invalid(Invalid) {}
+        Invalid(Invalid), UsedOutsideContract(false), UsedInContract(false) {}
 
   enum IsThisCapture { ThisCapture };
   Capture(IsThisCapture, bool IsNested, SourceLocation Loc,
@@ -658,14 +668,16 @@ public:
       : Loc(Loc), CaptureType(CaptureType),
         Kind(ByCopy ? Cap_ByCopy : Cap_ByRef), Nested(IsNested),
         CapturesThis(true), ODRUsed(false), NonODRUsed(false),
-        CapturedAcrossContract(false), Invalid(Invalid) {}
+        CapturedAcrossContract(false), Invalid(Invalid),
+        UsedOutsideContract(false), UsedInContract(false) {}
 
   enum IsVLACapture { VLACapture };
   Capture(IsVLACapture, const VariableArrayType *VLA, bool IsNested,
           SourceLocation Loc, QualType CaptureType)
       : CapturedVLA(VLA), Loc(Loc), CaptureType(CaptureType), Kind(Cap_VLA),
         Nested(IsNested), CapturesThis(false), ODRUsed(false),
-        NonODRUsed(false), CapturedAcrossContract(false), Invalid(false) {}
+        NonODRUsed(false), CapturedAcrossContract(false), Invalid(false),
+        UsedOutsideContract(false), UsedInContract(false) {}
 
   bool isThisCapture() const { return CapturesThis; }
   bool isVariableCapture() const {
@@ -704,6 +716,11 @@ public:
   }
 
   bool isCapturedAcrossContract() const { return CapturedAcrossContract; }
+
+  bool isUsedOutsideContract() const { return UsedOutsideContract; }
+  bool isUsedInContract() const { return UsedInContract; }
+  void markUsedOutsideContract() { UsedOutsideContract = true; }
+  void markUsedInContract() { UsedInContract = true; }
 
   /// Retrieve the location at which this variable was captured.
   SourceLocation getLocation() const { return Loc; }
@@ -977,6 +994,24 @@ public:
 
   /// Variables that are potentially ODR-used in CUDA/HIP.
   llvm::SmallPtrSet<VarDecl *, 4> CUDAPotentialODRUsedVars;
+
+  /// Diagnostic metadata for an entity implicitly captured inside one of this
+  /// lambda's contract assertions.
+  struct ContractCaptureDiagInfo {
+    SourceLocation UsageLoc;
+    SourceLocation ContractLoc;
+  };
+
+  /// Entities (ValueDecl*, or nullptr for `this`) implicitly referenced inside
+  /// one of this lambda's contract assertions. SmallMapVector preserves source
+  /// insertion order for deterministic diagnostics and covers both materialized
+  /// captures and non-odr-used local constants.
+  llvm::SmallMapVector<const ValueDecl *, ContractCaptureDiagInfo, 4>
+      ContractOnlyCaptureInfo;
+
+  /// Local constants potentially referenced outside all contract assertions of
+  /// this lambda without materializing a Capture.
+  llvm::SmallPtrSet<const ValueDecl *, 4> NonODRUsedConstantsOutsideContract;
 
   LambdaScopeInfo(DiagnosticsEngine &Diag)
       : CapturingScopeInfo(Diag, ImpCap_None) {
