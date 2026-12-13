@@ -3948,8 +3948,9 @@ def PointerAuth : TypeAttr {
 def Unused : InheritableAttr {
   let Spellings = [CXX11<"", "maybe_unused", 201603>, GCC<"unused">,
                    C23<"", "maybe_unused", 202106>];
-  let Subjects = SubjectList<[Var, Binding, ObjCIvar, Type, Enum, EnumConstant, Label,
-                              Field, ObjCMethod, FunctionLike]>;
+  let Subjects = SubjectList<[Var, Binding, ContractResultBinding, ObjCIvar,
+                              Type, Enum, EnumConstant, Label, Field,
+                              ObjCMethod, FunctionLike]>;
   let Documentation = [WarnMaybeUnusedDocs];
 }
 

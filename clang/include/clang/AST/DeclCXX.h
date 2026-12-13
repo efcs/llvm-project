@@ -4693,8 +4693,6 @@ class ContractSpecifierDecl final
   friend class ASTDeclReader;
   friend class ASTDeclWriter;
 
-  bool IsUninstantiated = false;
-
   /// The number of contracts in this sequence.
   unsigned NumContracts;
 
@@ -4702,12 +4700,7 @@ class ContractSpecifierDecl final
 
   ContractSpecifierDecl(DeclContext *DC, SourceLocation Loc,
                         unsigned NumContracts)
-      // DC is null on the deserialization path (CreateDeserialized); the real
-      // DeclContext is set later by the ASTReader. Guard the dependent-context
-      // query so it does not dereference a null DC.
-      : Decl(Decl::ContractSpecifier, DC, Loc),
-        IsUninstantiated(DC && DC->isDependentContext()),
-        NumContracts(NumContracts) {
+      : Decl(Decl::ContractSpecifier, DC, Loc), NumContracts(NumContracts) {
     std::uninitialized_fill_n(getTrailingObjects(), NumContracts, nullptr);
   }
 
@@ -4718,8 +4711,6 @@ class ContractSpecifierDecl final
   /// The declarations they own are not touched; they are given their
   /// function when the sequence is (setOwningFunction).
   void setContracts(ArrayRef<ContractStmt *> Contracts);
-
-  virtual void anchor();
 
 public:
   static ContractSpecifierDecl *Create(ASTContext &C, DeclContext *DC,

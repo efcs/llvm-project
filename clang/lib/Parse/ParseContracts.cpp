@@ -134,16 +134,32 @@ bool Parser::LateParseAngleBracketedTokens(CachedTokens &Toks) {
       ++Depth;
     } else if (Tok.is(tok::greater)) {
       --Depth;
-    } else if (Tok.is(tok::greatergreater) && Depth >= 2) {
-      Depth -= 2;
-      Token GT;
-      GT.startToken();
-      GT.setKind(tok::greater);
-      GT.setLocation(Tok.getLocation());
-      Toks.push_back(GT);
-      GT.setLocation(Tok.getLocation().getLocWithOffset(1));
-      Toks.push_back(GT);
-      ConsumeToken();
+    } else if (Tok.is(tok::greatergreater)) {
+      if (Depth >= 2) {
+        Depth -= 2;
+        Token GT;
+        GT.startToken();
+        GT.setKind(tok::greater);
+        GT.setLocation(Tok.getLocation());
+        GT.setLength(1);
+        Toks.push_back(GT);
+        GT.setLocation(Tok.getLocation().getLocWithOffset(1));
+        Toks.push_back(GT);
+        ConsumeToken();
+        continue;
+      }
+      // Depth == 1: split '>>' so the first '>' closes our '<' and the second
+      // '>' stays in the token stream for the enclosing construct.
+      Token FirstGT;
+      FirstGT.startToken();
+      FirstGT.setKind(tok::greater);
+      FirstGT.setLocation(Tok.getLocation());
+      FirstGT.setLength(1);
+      Toks.push_back(FirstGT);
+      Tok.setKind(tok::greater);
+      Tok.setLocation(Tok.getLocation().getLocWithOffset(1));
+      Tok.setLength(1);
+      --Depth;
       continue;
     } else if (Tok.is(tok::eof) || Tok.is(tok::semi)) {
       Diag(Tok, diag::err_expected) << tok::greater;
@@ -228,6 +244,8 @@ bool Parser::LateParseFunctionContractSpecifier(CachedTokens &Toks) {
   while (Tok.is(tok::l_square) && NextToken().is(tok::l_square)) {
     Toks.push_back(Tok);
     ConsumeBracket();
+    Toks.push_back(Tok);
+    ConsumeBracket();
     ConsumeAndStoreUntil(tok::r_square, Toks,
                          /*StopAtSemi=*/true,
                          /*ConsumeFinalToken=*/true);
@@ -276,9 +294,10 @@ StmtResult Parser::ParseContractAssertStatement() {
   DiagnoseContractKeywordCompat(Tok, CK);
   SourceLocation KeywordLoc = ConsumeToken();
 
+  bool IsInvalid = false;
   ContractStmtParts Parts;
-  // P4451: the assertion-control-specifier (P3400: the label).
-  if (!ParseContractAssertionControlSpecifier(Parts))
+  // P4451: the assertion-control-specifier.
+  if (!ParseContractAssertionControlSpecifier(Parts, IsInvalid))
     return StmtError();
   ParsedAttributes CXX11Attrs(AttrFactory);
   MaybeParseCXX11Attributes(CXX11Attrs);
@@ -294,7 +313,6 @@ StmtResult Parser::ParseContractAssertStatement() {
 
   // A result name is ill-formed here; it is parsed only so that Sema can say
   // so, and is not attached to the assertion.
-  bool IsInvalid = false;
   ContractResultBindingDecl *RND = nullptr;
   if (!ParseContractResultName(CK, /*ReturnTypeResolver=*/{}, ExprLoc, RND,
                                IsInvalid))
@@ -521,17 +539,10 @@ static bool splitTerminatingSpecifier(ArrayRef<Token> Toks, bool &Global,
 /// P4451: parse a contract assertion's optional assertion-control-specifier
 /// (P3400: its label) into \p Parts.  Returns false after a diagnostic the
 /// caller cannot recover from.
-bool Parser::ParseContractAssertionControlSpecifier(ContractStmtParts &Parts) {
+bool Parser::ParseContractAssertionControlSpecifier(ContractStmtParts &Parts,
+                                                    bool &IsInvalid) {
   if (Tok.isNot(tok::less))
     return true;
-  // P4451: without P3400, `< id-expression >' under -fcontracts-p4451 marks a
-  // terminating contract assertion.  The id-expression is not evaluated; it
-  // must not be dependent and name lookup for it must find the standard
-  // library declaration of std::contracts::controls::enforced, checked here:
-  // where the predicate is parsed, so a member function's class is complete
-  // and a function's parameters are in scope.  Its tokens are taken as a
-  // P3400 label's are, so anything that is not a name is reported once, by
-  // that check, and not also as whatever it fails to be as an expression.
   if (getLangOpts().ContractsP4451) {
     SourceLocation Loc = Tok.getLocation();
     CachedTokens Spec;
@@ -540,9 +551,11 @@ bool Parser::ParseContractAssertionControlSpecifier(ContractStmtParts &Parts) {
     bool Global = false;
     SmallVector<IdentifierLoc, 4> Names;
     bool IsName = splitTerminatingSpecifier(Spec, Global, Names);
-    Parts.IsTerminating = true;
-    Actions.CheckTerminatingSpecifier(Loc, IsName, Global, Names,
-                                      getCurScope());
+    if (Actions.CheckTerminatingSpecifier(Loc, IsName, Global, Names,
+                                          getCurScope()))
+      Parts.IsTerminating = true;
+    else
+      IsInvalid = true;
     return true;
   }
   // Recognise the syntax even when the flag that gives it a meaning is off,
@@ -600,8 +613,18 @@ bool Parser::ParseContractResultName(
       NextToken().is(tok::l_square) && GetLookAheadToken(2).is(tok::l_square)) {
     TentativeParsingAction TPA(*this);
     ConsumeToken();
-    ParsedAttributes Probe(AttrFactory);
-    MaybeParseCXX11Attributes(Probe);
+    // Skip one or more [[...]] attribute-specifiers without diagnosing during
+    // lookahead; the real MaybeParseCXX11Attributes below will parse and
+    // diagnose them once.
+    while (Tok.is(tok::l_square) && NextToken().is(tok::l_square)) {
+      ConsumeBracket();
+      ConsumeBracket();
+      if (!SkipUntil(tok::r_square, StopAtSemi))
+        break;
+      if (Tok.isNot(tok::r_square))
+        break;
+      ConsumeBracket();
+    }
     IsResultName = Tok.is(tok::colon);
     TPA.Revert();
   }
@@ -627,19 +650,6 @@ bool Parser::ParseContractResultName(
   if (Decl->isInvalidDecl())
     IsInvalid = true;
 
-  // [[maybe_unused]] is what a result name is given in practice: it keeps
-  // -Wunused quiet about one the predicate does not use.  It is
-  // applied here because the attribute's subject list, which the usual
-  // processing checks, names no result name.  Anything else goes through
-  // that processing, which diagnoses what does not apply to it.
-  SmallVector<ParsedAttr *, 2> MaybeUnused;
-  for (ParsedAttr &A : ResultNameAttrs)
-    if (A.getKind() == ParsedAttr::AT_Unused)
-      MaybeUnused.push_back(&A);
-  for (ParsedAttr *A : MaybeUnused) {
-    Decl->addAttr(UnusedAttr::Create(Actions.Context, *A));
-    ResultNameAttrs.remove(A);
-  }
   if (!ResultNameAttrs.empty())
     Actions.ProcessDeclAttributeList(getCurScope(), Decl, ResultNameAttrs);
 
@@ -665,8 +675,10 @@ StmtResult Parser::ParseContractPredicateAndFinish(
     Sema::ContractScopeRAII SemaContractScope(Actions, CK, ScopeOffset,
                                               KeywordLoc);
     ExprResult CondResult = ParseConditionalExpression();
-    if (CondResult.isInvalid())
+    if (CondResult.isInvalid()) {
+      Actions.CleanupVarDeclMarking();
       return CondResult;
+    }
     return Actions.ActOnContractAssertCondition(CondResult.get());
   }();
 
@@ -706,9 +718,10 @@ ContractStmt *Parser::ParseFunctionContractSpecifier(
 
   const char *CKStr = getContractKeywordStr(CK);
 
+  bool IsInvalid = false;
   ContractStmtParts Parts;
-  // P4451: the assertion-control-specifier (P3400: the label).
-  if (!ParseContractAssertionControlSpecifier(Parts))
+  // P4451: the assertion-control-specifier.
+  if (!ParseContractAssertionControlSpecifier(Parts, IsInvalid))
     return Invalid();
   ParsedAttributes CXX11Attrs(AttrFactory);
   MaybeParseCXX11Attributes(CXX11Attrs);
@@ -729,7 +742,6 @@ ContractStmt *Parser::ParseFunctionContractSpecifier(
   Actions.currentEvaluationContext().InImmediateEscalatingFunctionContext =
       false;
 
-  bool IsInvalid = false;
   ContractResultBindingDecl *RND = nullptr;
   if (!ParseContractResultName(CK, ReturnTypeResolver, ExprLoc, RND, IsInvalid))
     return Invalid();
@@ -750,6 +762,7 @@ ContractStmt *Parser::ParseFunctionContractSpecifier(
 void Parser::ParseLexedFunctionContracts(
     CachedTokens &ContractToks, Decl *FD,
     Parser::ContractEnterScopeKind ScopesToEnter) {
+  ParenBraceBracketBalancer BalancerRAIIObj(*this);
 
   // Add the 'stop' token.
   Token LastContractToken = ContractToks.back();
@@ -765,7 +778,7 @@ void Parser::ParseLexedFunctionContracts(
   PP.EnterTokenStream(ContractToks, true, /*IsReinject*/ true);
 
   // Consume the previously-pushed token.
-  ConsumeAnyToken();
+  ConsumeAnyToken(/*ConsumeCodeCompletionTok=*/true);
 
   // C++11 [expr.prim.general]p3:
   //   If a declaration declares a member function or member function
@@ -858,4 +871,31 @@ void Parser::ParseLexedFunctionContracts(
     ConsumeAnyToken();
 
   ContractToks.clear();
+}
+
+bool Parser::isFunctionContractAfterTrailingReturn() {
+  if (!isFunctionContractKeyword(Tok))
+    return false;
+  const Token &Next = NextToken();
+  if (Next.is(tok::coloncolon))
+    return false;
+  if (Next.is(tok::less)) {
+    unsigned Depth = 1;
+    for (unsigned I = 2;; ++I) {
+      const Token &T = GetLookAheadToken(I);
+      if (T.is(tok::eof) || T.is(tok::semi))
+        break;
+      if (T.is(tok::less)) {
+        ++Depth;
+      } else if (T.is(tok::greater)) {
+        if (--Depth == 0)
+          return !GetLookAheadToken(I + 1).is(tok::coloncolon);
+      } else if (T.is(tok::greatergreater)) {
+        if (Depth <= 2)
+          return Depth == 1 || !GetLookAheadToken(I + 1).is(tok::coloncolon);
+        Depth -= 2;
+      }
+    }
+  }
+  return true;
 }

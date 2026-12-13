@@ -19,6 +19,7 @@
 #include "clang/AST/ExprOpenMP.h"
 #include "clang/AST/StmtVisitor.h"
 #include "clang/AST/TypeBase.h"
+#include "clang/Lex/Preprocessor.h"
 #include "clang/Serialization/ASTReader.h"
 #include "clang/Serialization/ASTRecordWriter.h"
 #include "llvm/Bitstream/BitstreamWriter.h"
@@ -523,12 +524,10 @@ void ASTStmtWriter::VisitContractStmt(ContractStmt *S) {
   Record.AddAttributes(S->getAttrs());
   Record.push_back(S->isInvalid());
 
-  // P4451: the semantics the assertion may be evaluated with.
-  Record.push_back(S->getAllowedMask());
-
   // The predicate's text and the assertion's presumed location, which the
   // violation report carries: an importer generating code for the
   // assertion takes them from here, not from a source file it may not have.
+  SmallString<256> RemappedFile;
   StringRef File;
   unsigned Line = 0, Column = 0;
   std::string Text;
@@ -542,7 +541,10 @@ void ASTStmtWriter::VisitContractStmt(ContractStmt *S) {
     const SourceManager &SM = Ctx.getSourceManager();
     PresumedLoc PLoc = SM.getPresumedLoc(SM.getExpansionRange(Loc).getEnd());
     if (PLoc.isValid()) {
-      File = PLoc.getFilename();
+      RemappedFile = PLoc.getFilename();
+      Preprocessor::processPathForFileMacro(RemappedFile, Ctx.getLangOpts(),
+                                            Ctx.getTargetInfo());
+      File = RemappedFile;
       Line = PLoc.getLine();
       Column = PLoc.getColumn();
       Text = S->getSourceText(Ctx);

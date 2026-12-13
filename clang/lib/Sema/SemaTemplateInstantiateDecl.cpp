@@ -4845,12 +4845,15 @@ Decl *TemplateDeclInstantiator::VisitContractResultBindingDecl(
   QualType NewType = SemaRef.SubstType(D->getType(), TemplateArgs,
                                        D->getLocation(), D->getDeclName());
   if (NewType.isNull())
-    NewType = D->getType();
+    return nullptr;
 
   ContractResultBindingDecl *NewRND = SemaRef.ActOnResultNameDeclarator(
       ContractKind::Post, nullptr, NewType, D->getLocation(),
       D->getIdentifier(), D->getFunctionScopeDepth());
+  if (!NewRND)
+    return nullptr;
   NewRND->setDeclContext(Owner);
+  SemaRef.InstantiateAttrs(TemplateArgs, D, NewRND);
 
   return NewRND;
 }

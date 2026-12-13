@@ -1768,10 +1768,6 @@ def err_contract_terminating_require_flag : Error<
   "assertion-control-specifier naming 'enforced' requires "
   "'-fcontracts-p4451'">;
 
-def warn_contract_on_parameter_declarator : Warning<
-  "contract on a parameter declarator is ignored">,
-  InGroup<IgnoredAttributes>;
-
 defm contract_assertions : CXX26Compat<
   "%select{preconditions|postconditions|assertion statements}0 are">;
 def err_contract_assert_requires_contracts : Error<

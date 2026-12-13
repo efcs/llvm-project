@@ -78,7 +78,7 @@ TypeResult Parser::ParseTypeName(SourceRange *Range, DeclaratorContext Context,
   Declarator DeclaratorInfo(DS, ParsedAttributesView::none(), Context);
   if (!((Context == DeclaratorContext::TrailingReturn ||
          Context == DeclaratorContext::TrailingReturnVar) &&
-        isFunctionContractKeyword(Tok)))
+        isFunctionContractAfterTrailingReturn()))
     ParseDeclarator(DeclaratorInfo);
   if (Range)
     *Range = DeclaratorInfo.getSourceRange();
@@ -6736,9 +6736,11 @@ void Parser::ParseDeclaratorInternal(Declarator &D,
   // In a trailing return type the abstract-declarator ends at a function
   // contract specifier, after a ptr-operator as at its start (see
   // ParseTypeName): a labelled one would otherwise be taken for a template-id.
+  // Look past `::` and `<...>::` so pointer-to-member declarators naming a
+  // class `pre` or `post` (e.g. `auto f() -> int pre::*;`) still parse.
   if ((D.getContext() == DeclaratorContext::TrailingReturn ||
        D.getContext() == DeclaratorContext::TrailingReturnVar) &&
-      isFunctionContractKeyword(Tok)) {
+      isFunctionContractAfterTrailingReturn()) {
     D.SetIdentifier(nullptr, Tok.getLocation());
     return;
   }

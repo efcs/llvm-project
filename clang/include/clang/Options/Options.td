@@ -1827,14 +1827,14 @@ defm contracts : BoolFOption<"contracts",
   LangOpts<"Contracts">, DefaultFalse,
   PosFlag<SetTrue, [], [ClangOption, CC1Option, CLOption],
           "Enable support for C++ contracts">,
-  NegFlag<SetFalse, [], [ClangOption, CC1Option]>>;
+  NegFlag<SetFalse, [], [ClangOption, CC1Option, CLOption]>>;
 
 def fcontract_evaluation_semantic_EQ : Joined<["-"], "fcontract-evaluation-semantic=">,
   HelpText<"Specify contract evaluation semantic. The default value is 'enforce'.">,
   Values<!interleave([
     "ignore", "enforce", "observe", "quick_enforce",
   ], ",")>,
-  Visibility<[ClangOption, CC1Option]>,
+  Visibility<[ClangOption, CC1Option, CLOption]>,
   NormalizedValuesScope<"LangOptions::ContractEvaluationSemantic">,
   NormalizedValues<[
     "Ignore", "Enforce", "Observe", "QuickEnforce",
@@ -1843,20 +1843,18 @@ def fcontract_evaluation_semantic_EQ : Joined<["-"], "fcontract-evaluation-seman
 
 defm contracts_p3097 : BoolFOption<"contracts-p3097",
   LangOpts<"ContractsP3097">, DefaultFalse,
-  PosFlag<SetTrue, [], [ClangOption, CC1Option],
+  PosFlag<SetTrue, [], [ClangOption, CC1Option, CLOption],
           "Enable P3097 contract assertions on virtual functions"
           " (implied by -std=c++2d and later)">,
-  NegFlag<SetFalse, [], [ClangOption, CC1Option]>>;
+  NegFlag<SetFalse, [], [ClangOption, CC1Option, CLOption]>>;
 
 defm contracts_p4451 : BoolFOption<"contracts-p4451",
   LangOpts<"ContractsP4451">, DefaultFalse,
-  PosFlag<SetTrue, [], [ClangOption, CC1Option],
+  PosFlag<SetTrue, [], [ClangOption, CC1Option, CLOption],
           "Enable P4451 terminating contract assertions, "
           "`pre<std::contracts::controls::enforced>`"
-          " (implied by -std=c++26 and later"
-          ")"
-          >,
-  NegFlag<SetFalse, [], [ClangOption, CC1Option]>>;
+          " (implied by -std=c++26 and later)">,
+  NegFlag<SetFalse, [], [ClangOption, CC1Option, CLOption]>>;
 
 // C '_Defer' TS
 defm defer_ts : BoolFOption<"defer-ts",

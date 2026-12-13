@@ -42,6 +42,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
+#include "clang/AST/ODRHash.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/SaveAndRestore.h"
@@ -57,6 +58,8 @@ public:
   buildAttributesWithDummyNode(Sema &S, ParsedAttributes &Attrs,
                                ContractKind CK, SourceLocation Loc,
                                Expr *Cond) {
+    if (Attrs.empty())
+      return {};
     // The attributes are checked against a stand-in for the assertion, since
     // the real one is built with them.  The stand-in is a whole statement
     // holding the predicate, so an attribute that looks inside the statement
@@ -116,24 +119,33 @@ ExprResult Sema::ActOnContractAssertCondition(Expr *Cond) {
 static QualType getStdContractsTagType(Sema &S, StringRef Name,
                                        SourceLocation Loc) {
   NamespaceDecl *Std = S.getStdNamespace();
-  if (!Std)
-    return QualType();
+  if (!Std) {
+    LookupResult SR(S, &S.Context.Idents.get("std"), Loc,
+                    Sema::LookupNamespaceName);
+    bool Found = S.LookupQualifiedName(SR, S.Context.getTranslationUnitDecl());
+    SR.suppressDiagnostics();
+    if (!Found)
+      return QualType();
+    Std = SR.getAsSingle<NamespaceDecl>();
+    if (!Std)
+      return QualType();
+  }
 
   LookupResult NR(S, &S.Context.Idents.get("contracts"), Loc,
                   Sema::LookupNamespaceName);
-  if (!S.LookupQualifiedName(NR, Std)) {
-    NR.suppressDiagnostics();
+  bool FoundContracts = S.LookupQualifiedName(NR, Std);
+  NR.suppressDiagnostics();
+  if (!FoundContracts)
     return QualType();
-  }
   auto *Contracts = NR.getAsSingle<NamespaceDecl>();
   if (!Contracts)
     return QualType();
 
   LookupResult CR(S, &S.Context.Idents.get(Name), Loc, Sema::LookupTagName);
-  if (!S.LookupQualifiedName(CR, Contracts)) {
-    CR.suppressDiagnostics();
+  bool FoundTag = S.LookupQualifiedName(CR, Contracts);
+  CR.suppressDiagnostics();
+  if (!FoundTag)
     return QualType();
-  }
   auto *TD = CR.getAsSingle<TagDecl>();
   if (!TD)
     return QualType();
@@ -257,17 +269,9 @@ StmtResult Sema::BuildContractStmt(ContractKind CK, SourceLocation KeywordLoc,
                                    Expr *Cond, const ContractStmtParts &Parts) {
   StmtResult Res = ContractStmt::Create(Context, CK, KeywordLoc, Cond, Parts);
 
-  // P4451: a terminating contract assertion may use exactly the semantics
-  // P3400's std::contracts::controls::enforced allows, so a configured,
-  // dynamically selected or constant-evaluation semantic outside them is
-  // adjusted as it is for that label; set before the resolution below reads
-  // the mask.  No label object is involved, so the violation is reported as
-  // an unlabelled assertion's.
   if (Parts.IsTerminating)
-    if (auto *CS = Res.getAs<ContractStmt>()) {
+    if (auto *CS = Res.getAs<ContractStmt>())
       CS->setTerminating();
-      CS->setAllowedMask(TerminatingContractSemanticsMask);
-    }
 
   if (auto *CS = Res.getAs<ContractStmt>()) {
     // Whether the predicate can throw decides whether CodeGen guards it for an
@@ -321,7 +325,7 @@ StmtResult Sema::ActOnContractAssert(ContractKind CK, SourceLocation KeywordLoc,
   if (Res.isInvalid())
     return StmtError();
 
-  if (RND && RND->getType()->isUndeducedAutoType()) {
+  if (RND && RND->getType()->isUndeducedType()) {
     return Res;
   }
 
@@ -505,7 +509,7 @@ Sema::ActOnResultNameDeclarator(ContractKind CK, Scope *S, QualType RetType,
   // function. We'll replace this once we've completed the function definition
   // (which must be attached to this declaration).
   bool HasInventedPlaceholderTypes =
-      RetType->isUndeducedAutoType() && !RetType->isDependentType();
+      RetType->isUndeducedType() && !RetType->isDependentType();
   if (HasInventedPlaceholderTypes)
     RetType = Context.getAutoType(DeducedKind::DeducedAsDependent, QualType(),
                                   AutoTypeKeyword::Auto);
@@ -779,13 +783,20 @@ static bool isMemberTemplateSpecialization(const FunctionDecl *FD) {
   return FTD && FTD->isMemberSpecialization();
 }
 
-/// Whether \p S is or contains a lambda-expression.
+/// Whether \p S is or contains a lambda-expression (including inside TypeLocs
+/// such as `sizeof(decltype([]{}))`).
 static bool containsLambdaExpr(const Stmt *S) {
   if (!S)
     return false;
-  if (isa<LambdaExpr>(S))
-    return true;
-  return llvm::any_of(S->children(), containsLambdaExpr);
+  struct Finder : RecursiveASTVisitor<Finder> {
+    bool Found = false;
+    bool VisitLambdaExpr(LambdaExpr *) {
+      Found = true;
+      return false;
+    }
+  } F;
+  F.TraverseStmt(const_cast<Stmt *>(S));
+  return F.Found;
 }
 
 /// Whether two locations name the same offset in the same source file, both
@@ -860,25 +871,34 @@ static void collectDeclRefs(const Stmt *S,
 /// the same value -- a constant from an unnamed namespace in a header that
 /// both module files include.  Any other difference, including any other
 /// entity with internal linkage, still makes them differ.
-static bool isSamePredicateUpToInternalConstants(ASTContext &Ctx,
-                                                 const FunctionDecl *OrigDecl,
-                                                 const FunctionDecl *NewDecl,
-                                                 const Expr *A,
-                                                 const Expr *B) {
-  if ((!OrigDecl->isFromASTFile() && !NewDecl->isFromASTFile()) ||
-      OrigDecl->getOwningModule() == NewDecl->getOwningModule())
-    return false;
+static bool isSamePredicateUpToParmCVAndInternalConstants(
+    ASTContext &Ctx, const FunctionDecl *OrigDecl, const FunctionDecl *NewDecl,
+    const Expr *A, const Expr *B) {
+  bool CrossModule = (OrigDecl->isFromASTFile() || NewDecl->isFromASTFile()) &&
+                     OrigDecl->getOwningModule() != NewDecl->getOwningModule();
   SmallVector<const DeclRefExpr *, 8> RefsA, RefsB;
   collectDeclRefs(A, RefsA);
   collectDeclRefs(B, RefsB);
   if (RefsA.size() != RefsB.size())
     return false;
-  SmallVector<std::pair<DeclRefExpr *, ValueDecl *>, 2> Renamed;
+  SmallVector<std::pair<DeclRefExpr *, ValueDecl *>, 4> Renamed;
   for (auto [RefA, RefB] : llvm::zip_equal(RefsA, RefsB)) {
+    const auto *ParmA = dyn_cast<ParmVarDecl>(RefA->getDecl());
+    const auto *ParmB = dyn_cast<ParmVarDecl>(RefB->getDecl());
+    if (ParmA && ParmB && ParmA->getDeclContext() == OrigDecl &&
+        ParmB->getDeclContext() == NewDecl &&
+        ParmA->getFunctionScopeDepth() == ParmB->getFunctionScopeDepth() &&
+        ParmA->getFunctionScopeIndex() == ParmB->getFunctionScopeIndex()) {
+      if (!Ctx.hasSameType(ParmA->getType(), ParmB->getType()) &&
+          Ctx.hasSameUnqualifiedType(ParmA->getType(), ParmB->getType()))
+        Renamed.push_back({const_cast<DeclRefExpr *>(RefB),
+                           const_cast<ParmVarDecl *>(ParmA)});
+      continue;
+    }
+    if (!CrossModule)
+      continue;
     const auto *VarA = dyn_cast<VarDecl>(RefA->getDecl());
     const auto *VarB = dyn_cast<VarDecl>(RefB->getDecl());
-    // Parameters and other names local to the declaration, and names of one
-    // entity, are compared by hasSameExpr.
     if (!VarA || !VarB || VarA->isLocalVarDeclOrParm() ||
         VarB->isLocalVarDeclOrParm() ||
         VarA->getCanonicalDecl() == VarB->getCanonicalDecl())
@@ -900,16 +920,14 @@ static bool isSamePredicateUpToInternalConstants(ASTContext &Ctx,
   }
   if (Renamed.empty())
     return false;
-  // Compare the predicates with each such name in B naming A's object, then
-  // put B back as it was.
-  SmallVector<ValueDecl *, 2> Original;
-  for (auto [Ref, Var] : Renamed) {
+  SmallVector<ValueDecl *, 4> Original;
+  for (auto [Ref, DeclPtr] : Renamed) {
     Original.push_back(Ref->getDecl());
-    Ref->setDecl(Var);
+    Ref->setDecl(DeclPtr);
   }
   bool Same = Ctx.hasSameExpr(A, B);
-  for (auto [Entry, Var] : llvm::zip_equal(Renamed, Original))
-    Entry.first->setDecl(Var);
+  for (auto [Entry, DeclPtr] : llvm::zip_equal(Renamed, Original))
+    Entry.first->setDecl(DeclPtr);
   return Same;
 }
 
@@ -923,7 +941,8 @@ void Sema::CheckMergedFunctionContracts(FunctionDecl *FD) {
   // units, global module fragments.  Two from the same module file were
   // checked when it was built.
   if (!getLangOpts().Contracts || FD->isInvalidDecl() ||
-      FD->getTemplatedKind() != FunctionDecl::TK_NonTemplate)
+      (FD->getTemplatedKind() != FunctionDecl::TK_NonTemplate &&
+       FD->getTemplatedKind() != FunctionDecl::TK_FunctionTemplate))
     return;
   FunctionDecl *Canon = FD->getCanonicalDecl();
   if (Canon == FD || !FD->hasContracts() || !Canon->hasContracts() ||
@@ -1072,12 +1091,18 @@ bool Sema::CheckEquivalentContractSequence(FunctionDecl *OldDecl,
       // file, are one predicate under the ODR, not a lambda written again.
       bool HasLambda = containsLambdaExpr(OC->getCond()) ||
                        containsLambdaExpr(NC->getCond());
-      if (HasLambda && OC != NC &&
-          !isSameAssertionFromModuleFiles(Context, OrigDecl, NewDecl, OC, NC))
-        return DK_Cond;
+      if (HasLambda && OC != NC) {
+        if (!isSameAssertionFromModuleFiles(Context, OrigDecl, NewDecl, OC, NC))
+          return DK_Cond;
+        ODRHash H1, H2;
+        H1.AddStmt(OC->getCond());
+        H2.AddStmt(NC->getCond());
+        if (H1.CalculateHash() != H2.CalculateHash())
+          return DK_Cond;
+      }
       if (!HasLambda && !Context.hasSameExpr(OC->getCond(), NC->getCond()) &&
-          !isSamePredicateUpToInternalConstants(Context, OrigDecl, NewDecl,
-                                                OC->getCond(), NC->getCond()))
+          !isSamePredicateUpToParmCVAndInternalConstants(
+              Context, OrigDecl, NewDecl, OC->getCond(), NC->getCond()))
         return DK_Cond;
       // P4451: both have an assertion-control-specifier or neither does.
       if (OC->isTerminating() != NC->isTerminating())
@@ -2036,17 +2061,11 @@ static void markParamsNamedInContractsReferenced(const FunctionDecl *Owner,
   F.TraverseDecl(Owner->getContracts());
 }
 
-void Sema::ActOnContractsOnFinishFunctionDecl(FunctionDecl *D,
+void Sema::ActOnContractsOnFinishFunctionDecl(FunctionDecl *FD,
                                               bool IsDefinition) {
   // Checked with the contracts, once the parser attaches them.
   if (FunctionContractsPending)
     return;
-
-  FunctionDecl *FD;
-  if (FunctionTemplateDecl *FunTmpl = dyn_cast<FunctionTemplateDecl>(D))
-    FD = FunTmpl->getTemplatedDecl();
-  else
-    FD = D;
 
   // [temp.expl.spec]p12
   // ... and function-contract-specifier appearing in the declaration of a
@@ -2069,9 +2088,8 @@ void Sema::ActOnContractsOnFinishFunctionDecl(FunctionDecl *D,
        isMemberTemplateSpecialization(First))) {
     First = FD;
     for (FunctionDecl *P = FD->getPreviousDecl(); P; P = P->getPreviousDecl()) {
-      auto *Cls =
-          dyn_cast<ClassTemplateSpecializationDecl>(P->getLexicalDeclContext());
-      if (Cls && Cls->getSpecializationKind() == TSK_ImplicitInstantiation)
+      auto *RD = dyn_cast<CXXRecordDecl>(P->getLexicalDeclContext());
+      if (RD && RD->getTemplateSpecializationKind() == TSK_ImplicitInstantiation)
         continue;
       if (P->hasContracts()) {
         First = P;
@@ -2123,7 +2141,7 @@ void Sema::ActOnContractsOnFinishFunctionDecl(FunctionDecl *D,
 
   ContractSpecifierDecl *CSD = FD->getContracts();
 
-  if (!D->isTemplateInstantiation()) {
+  if (!FD->isTemplateInstantiation()) {
     // Note: IsInstantiation here means whether we're calling during the
     // instantiation of the contract specifier, rather than whether the FD
     // declares a function instantiation.
@@ -2236,7 +2254,7 @@ DeclResult Sema::RebuildContractsWithPlaceholderReturnType(FunctionDecl *FD) {
   ContractSpecifierDecl *CSD = FD->getContracts();
   assert(CSD && CSD->hasInventedPlaceholderTypes() &&
          "Cannot rebuild contracts without placeholders");
-  if (FD->isInvalidDecl()) {
+  if (FD->isInvalidDecl() || CSD->isInvalidDecl()) {
     CSD->setInvalidDecl(true);
     return DeclResult(/*IsInvalid*/ true);
   }
@@ -2307,7 +2325,7 @@ void Sema::ActOnContractsOnFinishFunctionBody(FunctionDecl *Def) {
   // If we had a deduced return type on a non-template function, we can now
   // attempt to deduce the return type and rebuild the contracts with the
   // deduced return type.
-  if (Def->hasContracts() &&
+  if (Def->hasContracts() && !Def->isDependentContext() &&
       Def->getContracts()->hasInventedPlaceholderTypes()) {
     assert((Def->isThisDeclarationADefinition() ||
             Def->isTemplateInstantiation()) &&

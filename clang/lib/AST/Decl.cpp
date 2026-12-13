@@ -3941,9 +3941,8 @@ ContractSpecifierDecl *FunctionDecl::getContractsInEffect() const {
        FirstFTD->isMemberSpecialization())) {
     for (const FunctionDecl *P = getPreviousDecl(); P;
          P = P->getPreviousDecl()) {
-      const auto *Cls =
-          dyn_cast<ClassTemplateSpecializationDecl>(P->getLexicalDeclContext());
-      if (Cls && Cls->getSpecializationKind() == TSK_ImplicitInstantiation)
+      const auto *RD = dyn_cast<CXXRecordDecl>(P->getLexicalDeclContext());
+      if (RD && RD->getTemplateSpecializationKind() == TSK_ImplicitInstantiation)
         continue;
       if (ContractSpecifierDecl *CSD = P->getContracts())
         return CSD;

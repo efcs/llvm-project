@@ -825,6 +825,7 @@ protected:
 public:
   friend class ASTDeclReader;
   friend class ASTDeclWriter;
+  friend class ASTNodeImporter;
 
   TypeSourceInfo *getTypeSourceInfo() const {
     return hasExtInfo() ? getExtInfo()->TInfo
@@ -3458,8 +3459,6 @@ class FieldDecl : public DeclaratorDecl, public Mergeable<FieldDecl> {
   unsigned Mutable : 1;
   LLVM_PREFERRED_TYPE(InitStorageKind)
   unsigned StorageKind : 2;
-  LLVM_PREFERRED_TYPE(bool)
-  unsigned IsConstifiedCapture : 1;
 
   mutable unsigned CachedFieldIndex : 28;
 
@@ -3500,7 +3499,6 @@ protected:
         CachedFieldIndex(0), Init() {
     if (BW)
       setBitWidth(BW);
-    IsConstifiedCapture = false;
   }
 
 public:
@@ -3662,11 +3660,6 @@ public:
 
   /// Set the captured variable length array type for this field.
   void setCapturedVLAType(const VariableArrayType *VLAType);
-
-  bool isConstifiedCapture() const { return IsConstifiedCapture; }
-  void setIsConstifiedCapture(bool Value = true) {
-    IsConstifiedCapture = Value;
-  }
 
   /// Returns the parent of this field declaration, which
   /// is the struct in which this field is defined.

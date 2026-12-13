@@ -18,4 +18,4 @@ int main() {
   return 0;
 }
 
-// REQUIRES: contracts-libcxx, native
+// REQUIRES: contracts-libcxx, contracts-asan, native

@@ -756,6 +756,23 @@ void ODRHash::AddFunctionDecl(const FunctionDecl *Function,
   for (auto *Param : Function->parameters())
     AddSubDecl(Param);
 
+  // Hash the function contract specifiers in effect for this declaration:
+  // both for class member declarations (SkipBody == true) and for function
+  // definitions (HasBody == true).
+  const ContractSpecifierDecl *Contracts = Function->getContractsInEffect();
+  AddBoolean(Contracts);
+  if (Contracts) {
+    unsigned NumContracts = 0;
+    for (const ContractStmt *CS : Contracts->contracts()) {
+      ID.AddInteger(static_cast<unsigned>(CS->getContractKind()));
+      AddBoolean(CS->isTerminating());
+      AddBoolean(CS->hasResultName());
+      AddStmt(CS->getCond());
+      ++NumContracts;
+    }
+    ID.AddInteger(NumContracts);
+  }
+
   if (SkipBody) {
     AddBoolean(false);
     return;
@@ -767,21 +784,6 @@ void ODRHash::AddFunctionDecl(const FunctionDecl *Function,
   AddBoolean(HasBody);
   if (!HasBody) {
     return;
-  }
-
-  // Two definitions that differ only in their function contract specifiers
-  // are different definitions.
-  const ContractSpecifierDecl *Contracts = Function->getContracts();
-  AddBoolean(Contracts);
-  if (Contracts) {
-    unsigned NumContracts = 0;
-    for (const ContractStmt *CS : Contracts->contracts()) {
-      ID.AddInteger(static_cast<unsigned>(CS->getContractKind()));
-      AddBoolean(CS->isTerminating());
-      AddStmt(CS->getCond());
-      ++NumContracts;
-    }
-    ID.AddInteger(NumContracts);
   }
 
   auto *Body = Function->getBody();

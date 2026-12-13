@@ -4046,8 +4046,6 @@ bool ContractSpecifierDecl::IsPreconditionPred(const ContractStmt *CS) {
   return CS->getContractKind() == ContractKind::Pre;
 }
 
-void ContractSpecifierDecl::anchor() {}
-
 bool ContractSpecifierDecl::hasCanonicalResultName() const {
   return getCanonicalResultName() != nullptr;
 }

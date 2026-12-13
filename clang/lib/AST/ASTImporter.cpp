@@ -3994,8 +3994,6 @@ ExpectedDecl ASTNodeImporter::VisitFunctionDecl(FunctionDecl *D) {
   AssociatedConstraint TrailingRequiresClause = D->getTrailingRequiresClause();
   TrailingRequiresClause.ConstraintExpr =
       importChecked(Err, TrailingRequiresClause.ConstraintExpr);
-  // Imported below, once the parameters the contracts name exist.
-  ContractSpecifierDecl *Contracts = nullptr;
 
   if (Err)
     return std::move(Err);
@@ -4028,7 +4026,7 @@ ExpectedDecl ASTNodeImporter::VisitFunctionDecl(FunctionDecl *D) {
             ToFunction, D, Importer.getToContext(), cast<CXXRecordDecl>(DC),
             ToInnerLocStart, NameInfo, T, TInfo, ESpec, D->UsesFPIntrin(),
             D->isInlineSpecified(), D->isImplicit(), D->getConstexprKind(),
-            ToInheritedConstructor, TrailingRequiresClause, Contracts))
+            ToInheritedConstructor, TrailingRequiresClause))
       return ToFunction;
   } else if (CXXDestructorDecl *FromDtor = dyn_cast<CXXDestructorDecl>(D)) {
 
@@ -4043,7 +4041,7 @@ ExpectedDecl ASTNodeImporter::VisitFunctionDecl(FunctionDecl *D) {
             ToFunction, D, Importer.getToContext(), cast<CXXRecordDecl>(DC),
             ToInnerLocStart, NameInfo, T, TInfo, D->UsesFPIntrin(),
             D->isInlineSpecified(), D->isImplicit(), D->getConstexprKind(),
-            TrailingRequiresClause, Contracts))
+            TrailingRequiresClause))
       return ToFunction;
 
     CXXDestructorDecl *ToDtor = cast<CXXDestructorDecl>(ToFunction);
@@ -4059,15 +4057,14 @@ ExpectedDecl ASTNodeImporter::VisitFunctionDecl(FunctionDecl *D) {
             ToFunction, D, Importer.getToContext(), cast<CXXRecordDecl>(DC),
             ToInnerLocStart, NameInfo, T, TInfo, D->UsesFPIntrin(),
             D->isInlineSpecified(), ESpec, D->getConstexprKind(),
-            SourceLocation(), TrailingRequiresClause, Contracts))
+            SourceLocation(), TrailingRequiresClause))
       return ToFunction;
   } else if (auto *Method = dyn_cast<CXXMethodDecl>(D)) {
     if (GetImportedOrCreateDecl<CXXMethodDecl>(
             ToFunction, D, Importer.getToContext(), cast<CXXRecordDecl>(DC),
             ToInnerLocStart, NameInfo, T, TInfo, Method->getStorageClass(),
             Method->UsesFPIntrin(), Method->isInlineSpecified(),
-            D->getConstexprKind(), SourceLocation(), TrailingRequiresClause,
-            Contracts))
+            D->getConstexprKind(), SourceLocation(), TrailingRequiresClause))
       return ToFunction;
   } else if (auto *Guide = dyn_cast<CXXDeductionGuideDecl>(D)) {
     ExplicitSpecifier ESpec =
@@ -4089,7 +4086,7 @@ ExpectedDecl ASTNodeImporter::VisitFunctionDecl(FunctionDecl *D) {
             ToFunction, D, Importer.getToContext(), DC, ToInnerLocStart,
             NameInfo, T, TInfo, D->getStorageClass(), D->UsesFPIntrin(),
             D->isInlineSpecified(), D->hasWrittenPrototype(),
-            D->getConstexprKind(), TrailingRequiresClause, Contracts))
+            D->getConstexprKind(), TrailingRequiresClause))
       return ToFunction;
   }
 
@@ -4159,7 +4156,10 @@ ExpectedDecl ASTNodeImporter::VisitFunctionDecl(FunctionDecl *D) {
   if (ContractSpecifierDecl *FromContracts = D->getContracts()) {
     if (Expected<ContractSpecifierDecl *> ToContractsOrErr =
             import(FromContracts))
-      ToFunction->setContracts(*ToContractsOrErr);
+      // Use setContractsImpl rather than setContracts so a shared pattern
+      // ContractSpecifierDecl on an uninstantiated specialization member keeps
+      // its pattern DeclContext.
+      ToFunction->setContractsImpl(*ToContractsOrErr);
     else
       return ToContractsOrErr.takeError();
   }
@@ -4971,6 +4971,8 @@ ASTNodeImporter::VisitContractSpecifierDecl(ContractSpecifierDecl *D) {
   auto DCOrErr = Importer.ImportContext(D->getDeclContext());
   if (!DCOrErr)
     return DCOrErr.takeError();
+  if (Decl *Imported = Importer.GetAlreadyImportedOrNull(D))
+    return Imported;
   ExpectedSLoc LocOrErr = import(D->getLocation());
   if (!LocOrErr)
     return LocOrErr.takeError();
@@ -7585,8 +7587,7 @@ ExpectedStmt ASTNodeImporter::VisitContractStmt(ContractStmt *S) {
     ToCS->setRecordedSource(ToCtx.backupStr(S->getRecordedSourceText()),
                             ToCtx.backupStr(S->getRecordedFile()),
                             S->getRecordedLine(), S->getRecordedColumn());
-  // P4451: the allowed semantics, and whether the assertion is terminating.
-  ToCS->setAllowedMask(S->getAllowedMask());
+  // P4451: whether the assertion is terminating.
   ToCS->setTerminating(S->isTerminating());
   return ToCS;
 }

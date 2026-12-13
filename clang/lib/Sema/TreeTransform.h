@@ -9290,7 +9290,8 @@ StmtResult TreeTransform<Derived>::TransformContractStmt(ContractStmt *S) {
   ContractStmtParts Parts;
   SmallVector<const Attr *> NewAttrs;
   for (auto *A : S->getAttrs())
-    NewAttrs.push_back(getDerived().TransformAttr(A));
+    if (const Attr *NewA = getDerived().TransformAttr(A))
+      NewAttrs.push_back(NewA);
   Parts.Attrs = NewAttrs;
 
   // Not unevaluated: a contract predicate is potentially evaluated.  The
@@ -9304,13 +9305,6 @@ StmtResult TreeTransform<Derived>::TransformContractStmt(ContractStmt *S) {
     PredicateContext.emplace(
         SemaRef, Sema::ExpressionEvaluationContext::PotentiallyEvaluated,
         Sema::ReuseLambdaContextDecl);
-  std::optional<Sema::CXXThisScopeRAII> OptThisScope;
-  if (S->getContractKind() != ContractKind::Assert) {
-    OptThisScope.emplace(getSema(),
-                         dyn_cast_if_present<CXXRecordDecl>(
-                             getSema().getFunctionLevelDeclContext()),
-                         Qualifiers());
-  }
 
   assert(getSema().getFunctionLevelDeclContext(true)->isFunctionOrMethod() &&
          "a contract is transformed inside its function");
@@ -9319,6 +9313,7 @@ StmtResult TreeTransform<Derived>::TransformContractStmt(ContractStmt *S) {
                                         ContractScopeOffset::FunctionContext,
                                         S->getKeywordLoc());
 
+  bool ResultNameInvalid = false;
   if (S->hasResultName()) {
     StmtResult NewResultName =
         getDerived().TransformStmt(S->getContractResultBindingDeclStmt());
@@ -9329,9 +9324,12 @@ StmtResult TreeTransform<Derived>::TransformContractStmt(ContractStmt *S) {
     // predicate dependent until the rebuild.
     if (Parts.ResultName && Parts.ResultName->isSingleDecl())
       if (auto *RND = dyn_cast<ContractResultBindingDecl>(
-              Parts.ResultName->getSingleDecl());
-          RND && RND->hasInventedPlaceholderType())
-        getSema().ContractScopeStack.back().UndeducedResultName = true;
+              Parts.ResultName->getSingleDecl())) {
+        if (RND->isInvalidDecl())
+          ResultNameInvalid = true;
+        if (RND->hasInventedPlaceholderType())
+          getSema().ContractScopeStack.back().UndeducedResultName = true;
+      }
   }
 
   Expr *Cond = S->getCond();
@@ -9347,8 +9345,14 @@ StmtResult TreeTransform<Derived>::TransformContractStmt(ContractStmt *S) {
 
   StmtResult Result = getDerived().RebuildContractStmt(
       S->getContractKind(), S->getKeywordLoc(), Cond, Parts);
-  if (auto *CS = dyn_cast_if_present<ContractStmt>(Result.get()))
+  if (auto *CS = dyn_cast_if_present<ContractStmt>(Result.get())) {
     CS->setRParenLoc(S->getRParenLoc());
+    if (ResultNameInvalid || S->isInvalid())
+      CS->setInvalid();
+    if (S->hasRecordedSource())
+      CS->setRecordedSource(S->getRecordedSourceText(), S->getRecordedFile(),
+                            S->getRecordedLine(), S->getRecordedColumn());
+  }
   return Result;
 }
 

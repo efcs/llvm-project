@@ -5,9 +5,8 @@
 // RUN: %clang_cc1 -std=c++26 -fcontracts -include-pch %t/h.pch -fsyntax-only -verify %t/use.cpp
 // RUN: %clang_cc1 -std=c++26 -fcontracts -include-pch %t/h.pch -fsyntax-only -ast-dump -ast-dump-filter f %t/dump.cpp | FileCheck %s
 
-// The contract state Sema stores on existing nodes -- FieldDecl
-// IsConstifiedCapture, LambdaCapture CapturedAcrossContract and ContractLoc
-// -- survives a PCH: a template instantiated from a PCH keeps the
+// The contract state Sema stores on existing nodes -- LambdaCapture
+// CapturedAcrossContract and ContractLoc -- survives a PCH: a template instantiated from a PCH keeps the
 // contract-specific diagnostic, and a by-reference capture in a predicate
 // keeps its const type.
 

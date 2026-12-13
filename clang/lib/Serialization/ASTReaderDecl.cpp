@@ -900,6 +900,7 @@ void ASTDeclReader::VisitContractResultBindingDecl(
   // Must mirror the writer (VisitValueDecl) so the result type is restored.
   VisitValueDecl(RND);
   RND->setFunctionScopeDepth(Record.readInt());
+  RND->HasInventedPlaceholderType = Record.readInt();
 }
 
 void ASTDeclReader::VisitEnumConstantDecl(EnumConstantDecl *ECD) {
@@ -1579,8 +1580,7 @@ void ASTDeclReader::VisitFieldDecl(FieldDecl *FD) {
   FD->Mutable = Record.readInt();
 
   unsigned Bits = Record.readInt();
-  FD->StorageKind = Bits >> 2;
-  FD->setIsConstifiedCapture((Bits >> 1) & 1);
+  FD->StorageKind = Bits >> 1;
   if (FD->StorageKind == FieldDecl::ISK_CapturedVLAType)
     FD->CapturedVLAType =
         cast<VariableArrayType>(Record.readType().getTypePtr());

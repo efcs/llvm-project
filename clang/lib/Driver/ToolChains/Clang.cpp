@@ -8098,20 +8098,23 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
     // Explicitly disabled (e.g. -std=c++26 -fno-contracts): tell -cc1.
     CmdArgs.push_back("-fno-contracts");
 
-  // The translation unit's contract evaluation semantic.
-  if (RenderCxxContracts)
+  // The translation unit's contract evaluation semantic and per-paper
+  // contract sub-flags. Claim them even when contracts are disabled (e.g.
+  // -fcontracts-p4451 -fno-contracts) so we do not emit spurious
+  // -Wunused-command-line-argument warnings.
+  if (RenderCxxContracts) {
     Args.AddLastArg(CmdArgs, options::OPT_fcontract_evaluation_semantic_EQ);
-
-  // P4451's terminating contract assertions (-cc1 implies them in C++26).
-  if (RenderCxxContracts)
     Args.AddLastArg(CmdArgs, options::OPT_fcontracts_p4451,
                     options::OPT_fno_contracts_p4451);
-
-  // P3097's contract assertions on virtual functions (-cc1 implies them in
-  // C++29).
-  if (RenderCxxContracts)
     Args.AddLastArg(CmdArgs, options::OPT_fcontracts_p3097,
                     options::OPT_fno_contracts_p3097);
+  } else {
+    Args.ClaimAllArgs(options::OPT_fcontract_evaluation_semantic_EQ);
+    Args.ClaimAllArgs(options::OPT_fcontracts_p4451);
+    Args.ClaimAllArgs(options::OPT_fno_contracts_p4451);
+    Args.ClaimAllArgs(options::OPT_fcontracts_p3097);
+    Args.ClaimAllArgs(options::OPT_fno_contracts_p3097);
+  }
 
   // The default new alignment can be specified using a dedicated option or via
   // a GCC-compatible option that also turns on aligned allocation.

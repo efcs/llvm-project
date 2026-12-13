@@ -944,9 +944,6 @@ void ASTDeclWriter::VisitFunctionDecl(FunctionDecl *D) {
 }
 
 void ASTDeclWriter::VisitContractSpecifierDecl(ContractSpecifierDecl *CSD) {
-  assert(!CSD->hasInventedPlaceholderTypes() &&
-         "Cannot have invented placeholders on a serializable declaration");
-
   // Record the number of contracts first to simplify deserialization: it is
   // read in ReadDeclRecord (before the decl is created, to size the trailing
   // storage), so it must precede the fields written by VisitDecl.
@@ -1226,8 +1223,7 @@ void ASTDeclWriter::VisitFieldDecl(FieldDecl *D) {
   VisitDeclaratorDecl(D);
   Record.push_back(D->isMutable());
 
-  Record.push_back((D->StorageKind << 2) | (D->isConstifiedCapture() << 1) |
-                   D->BitField);
+  Record.push_back((D->StorageKind << 1) | D->BitField);
   if (D->StorageKind == FieldDecl::ISK_CapturedVLAType)
     Record.AddTypeRef(QualType(D->getCapturedVLAType(), 0));
   else if (D->BitField)
@@ -1246,7 +1242,6 @@ void ASTDeclWriter::VisitFieldDecl(FieldDecl *D) {
       !D->isTopLevelDeclInObjCContainer() &&
       !D->isModulePrivate() &&
       !D->getBitWidth() &&
-      !D->isConstifiedCapture() &&
       !D->hasInClassInitializer() &&
       !D->hasCapturedVLAType() &&
       !D->hasExtInfo() &&
@@ -1931,6 +1926,7 @@ void ASTDeclWriter::VisitContractResultBindingDecl(
   // crashes template instantiation of the postcondition after a module import).
   VisitValueDecl(D);
   Record.push_back(D->getFunctionScopeDepth());
+  Record.push_back(D->hasInventedPlaceholderType());
   Code = serialization::DECL_CONTRACT_RESULT_BINDING;
 }
 

@@ -787,7 +787,7 @@ static void InitializeCPlusPlusFeatureTestMacros(const LangOptions &LangOpts,
   // paper may raise it too), so a vendor macro tells <contracts> to declare
   // its enforced label and raise __cpp_lib_contracts.
   if (LangOpts.Contracts && LangOpts.ContractsP4451)
-    Builder.defineMacro("__clang_contracts_p4451", "202612L");
+    Builder.defineMacro("__clang_contracts_p4451", "202611L");
   if (LangOpts.Char8)
     Builder.defineMacro("__cpp_char8_t", "202207L");
   Builder.defineMacro("__cpp_impl_destroying_delete", "201806L");

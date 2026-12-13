@@ -3,7 +3,7 @@
 // RUN: %clangxx_default_config -std=c++26 -stdlib=libstdc++ \
 // RUN:   -fcontract-evaluation-semantic=ignore -S -emit-llvm -o - %s \
 // RUN:   | FileCheck %s
-// REQUIRES: contracts-libstdcxx
+// REQUIRES: contracts-libstdcxx-p4451
 // expected-no-diagnostics
 
 // P4451 with libstdc++: under -std=c++26, which implies P4451, libstdc++'s

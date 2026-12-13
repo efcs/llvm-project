@@ -9262,8 +9262,10 @@ private:
       ContractScopeOffset ScopeOffset);
 
   /// P4451: the assertion-control-specifier (P3400: the label).
-  bool ParseContractAssertionControlSpecifier(ContractStmtParts &Parts);
+  bool ParseContractAssertionControlSpecifier(ContractStmtParts &Parts,
+                                              bool &IsInvalid);
   bool LateParseContractAssertionControlSpecifier(CachedTokens &Toks);
+  bool isFunctionContractAfterTrailingReturn();
   bool isTerminatingSpecifier();
   bool ParseContractOpenParen(const char *CKStr, BalancedDelimiterTracker &T,
                               SourceLocation &ExprLoc);

@@ -2329,9 +2329,6 @@ FieldDecl *Sema::BuildCaptureField(RecordDecl *RD, const sema::Capture &Capture,
   if (Capture.isVLATypeCapture())
     Field->setCapturedVLAType(Capture.getCapturedVLAType());
 
-  if (Capture.isCapturedAcrossContract())
-    Field->setIsConstifiedCapture(true);
-
   return Field;
 }
 

@@ -372,11 +372,13 @@ ContractStmt::getSemantic(const ASTContext &Ctx) const {
   // paper's resolution replaces.
   // P4451: a terminating contract assertion takes a terminating semantic:
   // enforce, where the translation unit's is not one it allows.
-  if (!(getAllowedMask() &
-        (1u << static_cast<unsigned>(
-             Ctx.getLangOpts().ContractOpts.DefaultSemantic))))
+  ContractEvaluationSemantic DefaultSem =
+      Ctx.getLangOpts().ContractOpts.DefaultSemantic;
+  if (isTerminating() &&
+      DefaultSem != ContractEvaluationSemantic::Enforce &&
+      DefaultSem != ContractEvaluationSemantic::QuickEnforce)
     return ContractEvaluationSemantic::Enforce;
-  return Ctx.getLangOpts().ContractOpts.DefaultSemantic;
+  return DefaultSem;
 }
 
 ContractEvaluationSemantic ContractStmt::resolveCachedSemantic(
@@ -399,11 +401,13 @@ ContractStmt::resolveSemantic(const ASTContext &Ctx, const DeclContext *FnCtx,
   // every assertion the semantic -fcontract-evaluation-semantic names.
   // P4451: a terminating contract assertion takes a terminating semantic:
   // enforce, where the translation unit's is not one it allows.
-  if (!(getAllowedMask() &
-        (1u << static_cast<unsigned>(
-             Ctx.getLangOpts().ContractOpts.DefaultSemantic))))
+  ContractEvaluationSemantic DefaultSem =
+      Ctx.getLangOpts().ContractOpts.DefaultSemantic;
+  if (isTerminating() &&
+      DefaultSem != ContractEvaluationSemantic::Enforce &&
+      DefaultSem != ContractEvaluationSemantic::QuickEnforce)
     return ContractEvaluationSemantic::Enforce;
-  return Ctx.getLangOpts().ContractOpts.DefaultSemantic;
+  return DefaultSem;
 }
 
 ContractEvaluationSemantic

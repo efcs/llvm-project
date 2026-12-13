@@ -534,9 +534,6 @@ void ASTStmtReader::VisitContractStmt(ContractStmt *S) {
   if (Record.readInt())
     S->setInvalid();
 
-  // P4451: the semantics the assertion may be evaluated with.
-  S->setAllowedMask(Record.readInt());
-
   // The recorded predicate text and presumed location.
   if (Record.readInt()) {
     std::string Text = Record.readString();

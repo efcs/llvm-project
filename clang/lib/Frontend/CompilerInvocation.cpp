@@ -4821,15 +4821,17 @@ bool CompilerInvocation::ParseLangArgs(LangOptions &Opts, ArgList &Args,
   // standard imply -fcontracts-p4451 unless -fno-contracts-p4451 turns it off.
   // Only the language mode does: -fcontracts with an earlier standard leaves
   // it off.
-  if (Opts.Contracts && Opts.CPlusPlus26)
-    Opts.ContractsP4451 =
-        Args.hasFlag(OPT_fcontracts_p4451, OPT_fno_contracts_p4451, true);
-  // C++29 adds P3097: with contracts on, -std=c++2d and every later standard
-  // imply -fcontracts-p3097 unless -fno-contracts-p3097 turns it off, again
-  // from the language mode alone.
-  if (Opts.Contracts && Opts.CPlusPlus29)
-    Opts.ContractsP3097 =
-        Args.hasFlag(OPT_fcontracts_p3097, OPT_fno_contracts_p3097, true);
+  if (!Opts.Contracts) {
+    Opts.ContractsP4451 = false;
+    Opts.ContractsP3097 = false;
+  } else {
+    if (Opts.CPlusPlus26)
+      Opts.ContractsP4451 =
+          Args.hasFlag(OPT_fcontracts_p4451, OPT_fno_contracts_p4451, true);
+    if (Opts.CPlusPlus29)
+      Opts.ContractsP3097 =
+          Args.hasFlag(OPT_fcontracts_p3097, OPT_fno_contracts_p3097, true);
+  }
 
   return Diags.getNumErrors() == NumErrorsBefore;
 }
