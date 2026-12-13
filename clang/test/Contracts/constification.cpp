@@ -92,8 +92,10 @@ struct ST {
   bool f(); // expected-note 1+ {{'f' declared here}}
   void g()
   pre(this->f()) // expected-error {{'this' argument to member function 'f' has type 'const NonStaticMembers::ST<int>', but function is not marked const}}
+  // expected-note@-1 {{'this' is 'const' within contract introduced here}}
   pre(++m) // expected-error {{cannot assign to non-static data member because it is considered 'const' inside of a contract}}
   post(this->f()) // expected-error {{'this' argument to member function 'f' has type 'const NonStaticMembers::ST<int>', but function is not marked const}}
+  // expected-note@-1 {{'this' is 'const' within contract introduced here}}
   post(++m) // expected-error {{cannot assign to non-static data member because it is considered 'const' inside of a contract}}
   {
     contract_assert(this->f()); // expected-error {{'this' argument to member function 'f' has type 'const NonStaticMembers::ST<int>', but function is not marked const}}

@@ -14640,6 +14640,8 @@ static NonConstCaptureKind isReferenceToNonConstCapture(Sema &S, Expr *E) {
   if (Binding) {
     assert(S.getLangOpts().CPlusPlus && "BindingDecl outside of C++?");
     assert(!isa<BlockDecl>(Binding->getDeclContext()));
+    if (S.getContractConstification(Binding) == CC_ApplyConst)
+      return NCCK_Contract;
     return NCCK_Lambda;
   }
 
@@ -21019,32 +21021,24 @@ bool Sema::tryCaptureVariable(ValueDecl *Var, SourceLocation ExprLoc,
 
   ConstificationInfo ConstTracker;
 
-  // Whether Var is declared inside a contract assertion: then it is not
-  // constified, and neither is a lambda's copy of it, every scope the
-  // capture crosses being inside the assertion.
+  // Whether Var is declared inside the active contract assertion of its
+  // declaring scope (e.g. inside a GNU statement-expression within a
+  // contract): then it is not constified when captured within that same
+  // assertion.
   bool DeclaredInContract = false;
-  // That the use is constified does not make the capture const: a use in a
-  // lambda's own contract assertion is const by [expr.prim.id.unqual], but
-  // the lambda's by-reference capture is not, and its body may modify the
-  // entity through it.  A capture is const where it crosses into a contract
-  // predicate: the variable's own scope is inside one (below), or a lambda
-  // the walk passes is (in the walk).
-  // If the scope that declares the variable is itself inside a contract
-  // predicate, an implicit by-reference capture crosses the contract boundary
-  // and must be const-qualified ([basic.contract.general]).  This decision has
-  // to be re-derived when a dependent lambda is instantiated: the const-ness of
-  // an implicit '[&]' capture is only computed here (there is no explicit
-  // capture to carry it), and the enclosing predicate's mutation of the
-  // captured entity is not checked until instantiation.  We must therefore not
-  // gate this on FunctionScopesStart: during template instantiation
-  // Sema::ContextRAII raises FunctionScopesStart past the function's own scope,
-  // which would otherwise drop the const and wrongly accept the mutation.
+  if (!isa<ParmVarDecl, ContractResultBindingDecl>(Var) &&
+      FunctionScopesIndex < FunctionScopes.size() &&
+      FunctionScopes[FunctionScopesIndex]->isInContract()) {
+    const ContractScopeRecord &CSR =
+        ContractScopeStack[FunctionScopes[FunctionScopesIndex]
+                               ->ContractScopeIndex];
+    if (CSR.KeywordLoc.isValid() && Var->getLocation().isValid() &&
+        !SourceMgr.isBeforeInTranslationUnit(Var->getLocation(),
+                                             CSR.KeywordLoc))
+      DeclaredInContract = true;
+  }
   if (!DeclaredInContract && FunctionScopesIndex < FunctionScopes.size() &&
       FunctionScopes[FunctionScopesIndex]->isInContract())
-    ConstTracker.enableDueToContract();
-
-  if (!DeclaredInContract &&
-      CaptureContext == CaptureContractContext::AcrossContract)
     ConstTracker.enableDueToContract();
 
   // Walk back down the scope stack, (e.g. from outer lambda to inner lambda)
@@ -21080,6 +21074,14 @@ bool Sema::tryCaptureVariable(ValueDecl *Var, SourceLocation ExprLoc,
       Nested = true;
     } else {
       LambdaScopeInfo *LSI = cast<LambdaScopeInfo>(CSI);
+
+      // CaptureContractContext::AcrossContract applies only to the innermost
+      // target lambda (I == N - 1, the last iteration), never to enclosing
+      // outer lambdas whose own contract boundaries are tracked via
+      // LSI->isInContract().
+      if (I == N - 1 && !DeclaredInContract &&
+          CaptureContext == CaptureContractContext::AcrossContract)
+        ConstTracker.enableDueToContract();
 
       Invalid = !captureInLambda(
           LSI, Var, ExprLoc, BuildAndDiagnose, CaptureType, DeclRefType, Nested,

@@ -168,19 +168,26 @@ std::optional<ExprResult> Sema::BuildImplicitMemberExprInContract(
   // `C() pre(sizeof(b) > 0);  // OK, b is not potentially evaluated`.
   if (isUnevaluatedContext())
     return std::nullopt;
-  const ContractScopeRecord *CSR = getCurrentContractEntry();
   const DeclContext *FnDC = getFunctionLevelDeclContext();
   // Where the reference is, as the diagnostic's %select: a constructor's
   // precondition (0), a destructor's postcondition (1); -1 where the rule
-  // does not apply.
+  // does not apply. Match the contract scope belonging to FnDC itself rather
+  // than the innermost contract scope (which may belong to a lambda inside the
+  // constructor/destructor body or nested inside the ctor precondition).
   unsigned DiagID = diag::err_contract_member_access_without_object;
   int Where = -1;
-  if (CSR && CSR->Kind == ContractKind::Pre &&
-      isa_and_nonnull<CXXConstructorDecl>(FnDC))
-    Where = 0;
-  else if (CSR && CSR->Kind == ContractKind::Post &&
-           isa_and_nonnull<CXXDestructorDecl>(FnDC))
-    Where = 1;
+  if (isa_and_nonnull<CXXConstructorDecl>(FnDC) ||
+      isa_and_nonnull<CXXDestructorDecl>(FnDC)) {
+    for (const ContractScopeRecord &CSR : llvm::reverse(ContractScopeStack)) {
+      if (CSR.ContextAtPush && CSR.ContextAtPush->Equals(FnDC)) {
+        if (CSR.Kind == ContractKind::Pre && isa<CXXConstructorDecl>(FnDC))
+          Where = 0;
+        else if (CSR.Kind == ContractKind::Post && isa<CXXDestructorDecl>(FnDC))
+          Where = 1;
+        break;
+      }
+    }
+  }
   if (Where < 0)
     return std::nullopt;
   // A call is ill-formed only if overload resolution selects a
@@ -701,6 +708,10 @@ getInterveningScopeEntries(const Sema &S, const ValueDecl *Var) {
     if (!V->isLocalVarDeclOrParm())
       return {};
     VD = V->getCanonicalDecl();
+  } else if (auto *BD = dyn_cast<BindingDecl>(VD)) {
+    const auto *DD = BD->getDecomposedDecl();
+    if (!DD || !DD->isLocalVarDeclOrParm())
+      return {};
   } else if (!isa<ContractResultBindingDecl>(VD)) {
     return {};
   }
@@ -1297,6 +1308,41 @@ struct PostconditionOdrUseVisitor : RecursiveASTVisitor<Derived> {
     return derived().TraverseStmt(E->getRHS());
   }
 
+  bool TraverseExplicitCastExpr(ExplicitCastExpr *E) {
+    if (E->getCastKind() == CK_ToVoid)
+      return TraverseDiscardedValue(E->getSubExpr());
+    return super::TraverseExplicitCastExpr(E);
+  }
+
+  bool TraverseCStyleCastExpr(CStyleCastExpr *E) {
+    if (E->getCastKind() == CK_ToVoid)
+      return TraverseDiscardedValue(E->getSubExpr());
+    return super::TraverseCStyleCastExpr(E);
+  }
+
+  bool TraverseCXXStaticCastExpr(CXXStaticCastExpr *E) {
+    if (E->getCastKind() == CK_ToVoid)
+      return TraverseDiscardedValue(E->getSubExpr());
+    return super::TraverseCXXStaticCastExpr(E);
+  }
+
+  bool TraverseCXXFunctionalCastExpr(CXXFunctionalCastExpr *E) {
+    if (E->getCastKind() == CK_ToVoid)
+      return TraverseDiscardedValue(E->getSubExpr());
+    return super::TraverseCXXFunctionalCastExpr(E);
+  }
+
+  bool TraversePackIndexingExpr(PackIndexingExpr *E) {
+    if (!super::TraversePackIndexingExpr(E))
+      return false;
+    // A pack-indexing expression (args...[i]) odr-uses only the *selected*
+    // element, which lives among the trailing substituted expressions rather
+    // than children().
+    if (E->isFullySubstituted())
+      return derived().TraverseStmt(E->getSelectedExpr());
+    return true;
+  }
+
   // Traverse E as a discarded-value expression.  Its potential results
   // ([basic.def.odr]/2) are exempt; everything else in it is traversed
   // normally, because a subexpression that is not a potential result -- an
@@ -1313,13 +1359,17 @@ struct PostconditionOdrUseVisitor : RecursiveASTVisitor<Derived> {
 
     Expr *S = E->IgnoreParens();
 
-    // A cast to void makes its operand a discarded-value expression
-    // ([expr.static.cast]).
-    if (auto *CE = dyn_cast<CastExpr>(S))
+    if (auto *CE = dyn_cast<CastExpr>(S)) {
       if (CE->getCastKind() == CK_ToVoid)
         return TraverseDiscardedValue(CE->getSubExpr());
+      if (isa<ImplicitCastExpr>(CE) &&
+          (CE->getCastKind() == CK_NoOp ||
+           CE->getCastKind() == CK_DerivedToBase ||
+           CE->getCastKind() == CK_UncheckedDerivedToBase))
+        return TraverseDiscardedValue(CE->getSubExpr());
+    }
 
-    if (auto *BO = dyn_cast<BinaryOperator>(S))
+    if (auto *BO = dyn_cast<BinaryOperator>(S)) {
       if (BO->getOpcode() == BO_Comma) {
         // `(a, b)` discarded: b supplies the potential results, and a is
         // itself a discarded-value expression.  `(x, y, true)` parses as
@@ -1328,6 +1378,21 @@ struct PostconditionOdrUseVisitor : RecursiveASTVisitor<Derived> {
           return false;
         return TraverseDiscardedValue(BO->getRHS());
       }
+      if (BO->getOpcode() == BO_PtrMemD) {
+        if (!TraverseDiscardedValue(BO->getLHS()))
+          return false;
+        return derived().TraverseStmt(BO->getRHS());
+      }
+    }
+
+    if (auto *ASE = dyn_cast<ArraySubscriptExpr>(S)) {
+      Expr *Base = ASE->getBase()->IgnoreImpCasts();
+      if (Base->getType()->isArrayType()) {
+        if (!TraverseDiscardedValue(Base))
+          return false;
+        return derived().TraverseStmt(ASE->getIdx());
+      }
+    }
 
     if (auto *CO = dyn_cast<ConditionalOperator>(S)) {
       // The condition is evaluated for its value; the arms supply the
@@ -1386,22 +1451,6 @@ public:
                                          CurrentContract == nullptr);
     if (CS->getCond())
       TraverseStmt(CS->getCond());
-    return true;
-  }
-
-  bool TraversePackIndexingExpr(PackIndexingExpr *E) {
-    if (!super::TraversePackIndexingExpr(E))
-      return false;
-    // A pack-indexing expression (args...[i]) odr-uses only the *selected*
-    // element.  That element lives among the trailing substituted expressions,
-    // not among children() -- which the base visitor traverses and which hold
-    // only the dependent pack pattern and the index.  Traverse the selected
-    // element so its parameter reference reaches VisitDeclRefExpr and is
-    // checked.  In an uninstantiated template the index is not yet known (there
-    // is no selected element); the dependent parameter is diagnosed once the
-    // pack-indexing expression is substituted at instantiation.
-    if (E->isFullySubstituted())
-      return TraverseStmt(E->getSelectedExpr());
     return true;
   }
 
@@ -1509,25 +1558,39 @@ static void diagnoseRedeclParamConst(
   // (Sema::CheckPostconditionParamsOnRedecl).  The declarations to consult are
   // those of the function template, or of the member function of a class
   // template that this specializes, with the matching template arguments.
-  SmallVector<const FunctionDecl *, 4> Patterns;
-  std::optional<MultiLevelTemplateArgumentList> TemplateArgs;
   FunctionTemplateDecl *FTD = FD->getPrimaryTemplate();
+  struct PatternWithArgs {
+    const FunctionDecl *Pattern;
+    const MultiLevelTemplateArgumentList *Args;
+  };
+  SmallVector<PatternWithArgs, 4> Patterns;
+  std::optional<MultiLevelTemplateArgumentList> OwnTemplateArgs;
+  std::optional<MultiLevelTemplateArgumentList> MemberTemplateArgs;
+
   if (FTD && FD->getTemplateSpecializationArgs()) {
-    // redecls() on a RedeclarableTemplateDecl yields the base type.
+    // Exactly one level for FTD's own redeclarations: FTD belongs to an
+    // already-instantiated enclosing class if there is one, so its template
+    // parameters are at depth 0.
+    OwnTemplateArgs.emplace(FTD, FD->getTemplateSpecializationArgs()->asArray(),
+                            /*Final=*/true);
     for (auto *RD : FTD->redecls())
-      Patterns.push_back(cast<FunctionTemplateDecl>(RD)->getTemplatedDecl());
-    // Exactly one level, holding this function template's own arguments.
-    // The pattern belongs to an already-instantiated enclosing class if
-    // there is one, so its template parameters are at depth 0 either way;
-    // adding the class's arguments as an outer level made `U` in
-    // Foo<int>::bar<const int> resolve to the class's `int` and rejected a
-    // well-formed program.
-    TemplateArgs.emplace(FTD, FD->getTemplateSpecializationArgs()->asArray(),
-                         /*Final=*/true);
+      Patterns.push_back(
+          {cast<FunctionTemplateDecl>(RD)->getTemplatedDecl(),
+           &*OwnTemplateArgs});
+    // Out-of-line member function template redeclarations on the uninstantiated
+    // member template use the full multi-level instantiation arguments.
+    if (FunctionTemplateDecl *MemberFTD =
+            FTD->getInstantiatedFromMemberTemplate()) {
+      MemberTemplateArgs = S.getTemplateInstantiationArgs(FD);
+      for (auto *RD : MemberFTD->redecls())
+        Patterns.push_back(
+            {cast<FunctionTemplateDecl>(RD)->getTemplatedDecl(),
+             &*MemberTemplateArgs});
+    }
   } else if (FunctionDecl *Member = FD->getInstantiatedFromMemberFunction()) {
+    MemberTemplateArgs = S.getTemplateInstantiationArgs(FD);
     for (const FunctionDecl *RD : Member->redecls())
-      Patterns.push_back(RD);
-    TemplateArgs = S.getTemplateInstantiationArgs(FD);
+      Patterns.push_back({RD, &*MemberTemplateArgs});
   } else {
     return;
   }
@@ -1536,25 +1599,26 @@ static void diagnoseRedeclParamConst(
     // Already ill-formed on its own account and diagnosed there; saying it
     // twice for one parameter helps nobody.  This exists for the case where
     // the surviving parameter looks fine and another declaration did not.
-    if (!FD->getParamDecl(Idx)->getType().isConstQualified())
+    if (!FD->getParamDecl(Idx)->getOriginalType().isConstQualified() ||
+        FD->getParamDecl(Idx)->getOriginalType()->isArrayType() ||
+        FD->getParamDecl(Idx)->getOriginalType()->isFunctionType())
       continue;
 
-    for (const FunctionDecl *Pattern : Patterns) {
-
-      // A pack breaks the index correspondence this relies on: one written
-      // parameter becomes N in the instantiation, so Idx does not name the
-      // same parameter on both sides.  Packs are covered where they are
-      // expanded, not here.
-      if (Pattern->getNumParams() != FD->getNumParams())
-        continue;
-      if (Idx >= Pattern->getNumParams())
+    for (const auto &[Pattern, PArgs] : Patterns) {
+      // Leading non-pack parameters before the first parameter pack preserve
+      // exact index correspondence even when a trailing pack expands to N!=1.
+      unsigned FirstPackIdx = Pattern->getNumParams();
+      for (unsigned I = 0, N = Pattern->getNumParams(); I != N; ++I) {
+        if (Pattern->getParamDecl(I)->isParameterPack()) {
+          FirstPackIdx = I;
+          break;
+        }
+      }
+      if (Idx >= FirstPackIdx)
         continue;
 
       const ParmVarDecl *P = Pattern->getParamDecl(Idx);
-      if (P->isParameterPack())
-        continue;
-
-      QualType T = P->getType();
+      QualType T = P->getOriginalType();
       if (T->isReferenceType() || T->containsUnexpandedParameterPack())
         continue;
 
@@ -1564,7 +1628,7 @@ static void diagnoseRedeclParamConst(
           return;
         Sema::SFINAETrap Trap(S);
         QualType Subst =
-            S.SubstType(T, *TemplateArgs, P->getLocation(), P->getDeclName());
+            S.SubstType(T, *PArgs, P->getLocation(), P->getDeclName());
         if (Subst.isNull() || Trap.hasErrorOccurred())
           continue;
         // Still dependent means this declaration's parameter type mentions
@@ -1574,11 +1638,19 @@ static void diagnoseRedeclParamConst(
         T = Subst;
       }
 
-      if (T.isConstQualified())
+      ParamReferenceChecker::DiagSelector Selector =
+          ParamReferenceChecker::DS_None;
+      if (T->isArrayType() || T->isArrayParameterType())
+        Selector = ParamReferenceChecker::DS_Array;
+      else if (T->isFunctionType())
+        Selector = ParamReferenceChecker::DS_Function;
+      else if (!T.isConstQualified())
+        Selector = ParamReferenceChecker::DS_NotConst;
+      if (Selector == ParamReferenceChecker::DS_None)
         continue;
 
       S.Diag(UseLoc, diag::err_contract_postcondition_parameter_type_invalid)
-          << getParamNameForDiag(FD, Idx) << ParamReferenceChecker::DS_NotConst;
+          << getParamNameForDiag(FD, Idx) << Selector;
       S.Diag(P->getTypeSpecStartLoc(), diag::note_parameter_type)
           << T << P->getSourceRange();
       FD->getContracts()->setInvalidDecl(true);
@@ -1609,7 +1681,11 @@ namespace {
 /// predicate.
 class PostconditionParamUseCollector
     : public PostconditionOdrUseVisitor<PostconditionParamUseCollector> {
+  const FunctionDecl *Owner;
+
 public:
+  explicit PostconditionParamUseCollector(const FunctionDecl *Owner)
+      : Owner(Owner) {}
   struct Use {
     SourceLocation Loc;
     const ParmVarDecl *Parm;
@@ -1618,9 +1694,7 @@ public:
 
   bool VisitDeclRefExpr(DeclRefExpr *E) {
     const auto *PVD = dyn_cast_if_present<ParmVarDecl>(E->getDecl());
-    if (!PVD || E->isNonOdrUse() || PVD->getFunctionScopeDepth() != 0 ||
-        PVD->getType()->isReferenceType() ||
-        !isa_and_present<FunctionDecl>(PVD->getDeclContext()))
+    if (!PVD || !Owner || !isOwnValueParmOdrUse(Owner, PVD, E))
       return true;
     Used.insert({PVD->getFunctionScopeIndex(), {E->getExprLoc(), PVD}});
     return true;
@@ -1636,7 +1710,8 @@ void Sema::CheckPostconditionParamsOnRedecl(FunctionDecl *OldDecl,
   ContractSpecifierDecl *CSD = OldDecl->getContractsInEffect();
   if (!CSD || CSD->isInvalidDecl())
     return;
-  PostconditionParamUseCollector Collector;
+  const FunctionDecl *Owner = OldDecl->getContractsOwner();
+  PostconditionParamUseCollector Collector(Owner);
   for (ContractStmt *CS : CSD->postconditions())
     Collector.TraverseStmt(CS);
 
@@ -1644,11 +1719,20 @@ void Sema::CheckPostconditionParamsOnRedecl(FunctionDecl *OldDecl,
     if (Idx >= NewDecl->getNumParams())
       continue;
     const ParmVarDecl *P = NewDecl->getParamDecl(Idx);
-    QualType T = P->getType();
+    QualType T = P->getOriginalType();
     // A dependent type is judged on instantiation (diagnoseRedeclParamConst),
     // and a pack does not correspond by index.
-    if (T->isDependentType() || T->isReferenceType() || P->isParameterPack() ||
-        T.isConstQualified())
+    if (T->isDependentType() || T->isReferenceType() || P->isParameterPack())
+      continue;
+    ParamReferenceChecker::DiagSelector Selector =
+        ParamReferenceChecker::DS_None;
+    if (T->isArrayType() || T->isArrayParameterType())
+      Selector = ParamReferenceChecker::DS_Array;
+    else if (T->isFunctionType())
+      Selector = ParamReferenceChecker::DS_Function;
+    else if (!T.isConstQualified())
+      Selector = ParamReferenceChecker::DS_NotConst;
+    if (Selector == ParamReferenceChecker::DS_None)
       continue;
     // The redeclaration may leave the parameter unnamed; then name it as the
     // postcondition does.
@@ -1656,7 +1740,7 @@ void Sema::CheckPostconditionParamsOnRedecl(FunctionDecl *OldDecl,
         P->getIdentifier() ? P->getIdentifier() : Use.Parm->getIdentifier();
     Diag(P->getTypeSpecStartLoc(),
          diag::err_contract_postcondition_parameter_type_invalid)
-        << Name << ParamReferenceChecker::DS_NotConst;
+        << Name << Selector;
     Diag(Use.Loc, diag::note_contract_postcondition_parameter_use);
   }
 }
@@ -1804,6 +1888,9 @@ void Sema::InstantiateFunctionContractsOnUse(
     return;
 
   // Guard against recursive / re-entrant instantiation.
+  // [dcl.contract.func]: contract assertions are not part of the immediate
+  // context during substitution.
+  NonSFINAEContext _(*this);
   InstantiatingTemplate Inst(*this, PointOfInstantiation, Function);
   if (Inst.isInvalid())
     return;
@@ -1931,6 +2018,10 @@ void Sema::InstantiateContractSpecifier(
       !holdsPatternContractSpecifier(Instantiation, Pattern))
     return;
 
+  // [dcl.contract.func]: contract assertions are not part of the immediate
+  // context during substitution.
+  NonSFINAEContext _(*this);
+
   auto *Method = const_cast<CXXMethodDecl *>(
       dyn_cast_if_present<CXXMethodDecl>(Instantiation));
 
@@ -1944,7 +2035,7 @@ void Sema::InstantiateContractSpecifier(
       currentEvaluationContext().InImmediateEscalatingFunctionContext, false);
   Sema::CXXThisScopeRAII ThisScope(
       SemaRef, Method ? Method->getParent() : nullptr,
-      Method ? Method->getMethodQualifiers().withConst() : Qualifiers{},
+      Method ? Method->getMethodQualifiers() : Qualifiers{},
       Method != nullptr);
 
   LocalInstantiationScope Scope(*this, true);
@@ -2210,7 +2301,7 @@ struct RebuildFunctionContracts
   Decl *TransformDefinition(SourceLocation Loc, Decl *D) {
     auto *OldVar = dyn_cast<VarDecl>(D);
     if (!LocalsOf || !OldVar || !OldVar->hasLocalStorage() ||
-        isa<ParmVarDecl, DecompositionDecl>(OldVar))
+        isa<ParmVarDecl>(OldVar))
       return TreeTransform::TransformDefinition(Loc, D);
     DeclContext *NewDC = OldVar->getDeclContext();
     if (NewDC != LocalsOf) {
@@ -2224,10 +2315,27 @@ struct RebuildFunctionContracts
         getDerived().TransformType(OldVar->getTypeSourceInfo());
     if (!TSI)
       return nullptr;
-    auto *NewVar = VarDecl::Create(
-        SemaRef.Context, NewDC, OldVar->getInnerLocStart(),
-        OldVar->getLocation(), OldVar->getIdentifier(), TSI->getType(), TSI,
-        OldVar->getStorageClass());
+    VarDecl *NewVar = nullptr;
+    if (auto *OldDD = dyn_cast<DecompositionDecl>(OldVar)) {
+      SmallVector<BindingDecl *, 8> NewBindings;
+      for (BindingDecl *OldBD : OldDD->bindings()) {
+        auto *NewBD = BindingDecl::Create(
+            SemaRef.Context, NewDC, OldBD->getLocation(),
+            OldBD->getIdentifier(), SemaRef.Context.DependentTy);
+        NewDC->addHiddenDecl(NewBD);
+        transformedLocalDecl(OldBD, {NewBD});
+        NewBindings.push_back(NewBD);
+      }
+      NewVar = DecompositionDecl::Create(
+          SemaRef.Context, NewDC, OldDD->getInnerLocStart(),
+          OldDD->getLocation(), OldDD->getEndLoc(), TSI->getType(), TSI,
+          OldDD->getStorageClass(), NewBindings);
+    } else {
+      NewVar = VarDecl::Create(
+          SemaRef.Context, NewDC, OldVar->getInnerLocStart(),
+          OldVar->getLocation(), OldVar->getIdentifier(), TSI->getType(), TSI,
+          OldVar->getStorageClass());
+    }
     NewVar->setConstexpr(OldVar->isConstexpr());
     NewDC->addHiddenDecl(NewVar);
     transformedLocalDecl(OldVar, {NewVar});
@@ -2243,6 +2351,9 @@ struct RebuildFunctionContracts
     } else {
       SemaRef.ActOnUninitializedDecl(NewVar);
     }
+    if (auto *NewDD = dyn_cast<DecompositionDecl>(NewVar);
+        NewDD && !NewDD->isInvalidDecl())
+      SemaRef.CheckCompleteVariableDeclaration(NewDD);
     return NewVar;
   }
 };
@@ -2342,6 +2453,9 @@ void Sema::ActOnContractsOnFinishFunctionBody(FunctionDecl *Def) {
       Def->setContracts(NewCSD);
       if (NewCSD->isInvalidDecl())
         Def->setInvalidDecl(true);
+      else if (!Def->isInvalidDecl())
+        CheckFunctionContracts(Def, /*IsDefinition=*/true,
+                               /*IsInstantiation=*/false);
     }
   }
 }
@@ -2378,6 +2492,12 @@ bool Sema::isUsageAcrossContract(const ValueDecl *VD) {
         Var->getStorageDuration() == SD_Static ||
         Var->getStorageDuration() == SD_Thread)
       return true;
+  if (const auto *BD = dyn_cast<BindingDecl>(VD))
+    if (const auto *DD = BD->getDecomposedDecl())
+      if (!DD->isLocalVarDeclOrParm() ||
+          DD->getStorageDuration() == SD_Static ||
+          DD->getStorageDuration() == SD_Thread)
+        return true;
   // Nor is a template parameter captured.
   if (isa<NonTypeTemplateParmDecl>(VD))
     return true;
@@ -2521,10 +2641,8 @@ ContractConstification Sema::getContractConstification(const ValueDecl *VD) {
 }
 
 static const DeclContext *
-walkUpDeclContextToFunction(const DeclContext *DC, bool AllowLambda = false) {
-  while (true) {
-    assert(DC &&
-           "the walk ends at a function before leaving the translation unit");
+walkUpDeclContextToThisOwner(const DeclContext *DC, bool AllowLambda = false) {
+  while (DC) {
     if (isa<BlockDecl>(DC) || isa<EnumDecl>(DC) || isa<CapturedDecl>(DC) ||
         isa<RequiresExprBodyDecl>(DC) || isa<LinkageSpecDecl>(DC) ||
         (isa<CXXRecordDecl>(DC) && cast<CXXRecordDecl>(DC)->isLambda())) {
@@ -2536,16 +2654,6 @@ walkUpDeclContextToFunction(const DeclContext *DC, bool AllowLambda = false) {
     } else
       break;
   }
-  if (DC) {
-    if (!DC->isFunctionOrMethod()) {
-      assert((!DC->getParent() || !DC->getParent()->isFunctionOrMethod()) &&
-             "a non-function context is outside every function");
-      assert(!DC->getLexicalParent() ||
-             !DC->getLexicalParent()->isFunctionOrMethod());
-    }
-  }
-  if (DC && !DC->isFunctionOrMethod())
-    return nullptr;
   return DC;
 }
 
@@ -2553,28 +2661,15 @@ QualType Sema::adjustCXXThisTypeForContracts(QualType QT) {
   if (!getCurrentContractEntry())
     return QT;
 
-  // 'this' is constified any time the `this` object that is captured by a
-  // lambda which exists fully within a contract.
-  //
-  // We need to ensure that we haven't entered a nested member function context,
-  // because in that case we don't want to constify the `this` object. For
-  // example:
-  // ```
-  // struct A {
-  //   void f() {
-  //     [&]() {
-  //        contract_assert([&] {
-  //           struct B { int x; void f() { ++x; } };
-  //            return true;
-  //          }());
-  //      }();
-  //   }};
-  // ```
+  // 'this' is constified when it belongs to the same enclosing function,
+  // class (for default member initializers), or namespace/TU (for eager
+  // out-of-line member function contracts) as the active contract scope, and
+  // not when we have entered an unrelated nested class or member function.
   const DeclContext *ContractContext =
-      walkUpDeclContextToFunction(getCurrentContractEntry()->ContextAtPush);
+      walkUpDeclContextToThisOwner(getCurrentContractEntry()->ContextAtPush);
   if (!ContractContext)
     return QT;
-  const DeclContext *QTContext = walkUpDeclContextToFunction(CurContext);
+  const DeclContext *QTContext = walkUpDeclContextToThisOwner(CurContext);
   if (!QTContext)
     return QT;
   if (!ContractContext->Equals(QTContext))
@@ -2867,8 +2962,11 @@ ArrayRef<Sema::ContractScopeRecord> Sema::getContractScopes() const {
 const DeclContext *
 Sema::ContractScopeRecord::getFunctionContext(bool AllowLambda) const {
   if (!ContextAtPush->isFunctionOrMethod() ||
-      (isLambdaCallOperator(ContextAtPush) && !AllowLambda))
-    return walkUpDeclContextToFunction(ContextAtPush, AllowLambda);
+      (isLambdaCallOperator(ContextAtPush) && !AllowLambda)) {
+    const DeclContext *Owner =
+        walkUpDeclContextToThisOwner(ContextAtPush, AllowLambda);
+    return Owner && Owner->isFunctionOrMethod() ? Owner : nullptr;
+  }
   return ContextAtPush;
 }
 
@@ -2911,25 +3009,15 @@ void Sema::PushContractScope(ContractKind Kind, ContractScopeOffset ScopeOffset,
       Pos != ContractScopeIndexMap.end())
     Record.PrevIndexForContext = Pos->second;
   ContractScopeIndexMap[CurContext] = Record.Index;
-  // P2900R8 [expr.prim.this]p2
-  //   If the expression 'this' appears ... in a contract assertion
-  //     (including as the result of the implicit transformation in the body of
-  //     a non-static member function and including in the bodies of nested
-  //     lambda-expressions),
-  // ...
-  //  const is combined with the cv-qualifier-seq used to generate the resulting
-  //  type (see below
+  // Record whether the contract constifies a non-const CXXThisTypeOverride
+  // (used for the diagnostic note when calling a non-const member function).
+  // Do NOT mutate CXXThisTypeOverride in place: getCurrentThisType() applies
+  // contract constification via adjustCXXThisTypeForContracts() while keeping
+  // UncontractedThisTy clean for [*this]() mutable copy captures.
   if (!CXXThisTypeOverride.isNull()) {
     assert(CXXThisTypeOverride->isPointerType() && "'this' has pointer type");
-    QualType ClassType = CXXThisTypeOverride->getPointeeType();
-    if (!ClassType.isConstQualified()) {
-      // In the predicate `*this` is const: add the qualifier (popping the
-      // scope restores PreviousCXXThisType), and record that the contract
-      // added it, for the diagnostic when that const rejects a member call.
-      ClassType.addConst();
+    if (!CXXThisTypeOverride->getPointeeType().isConstQualified())
       Record.AddedConstToCXXThis = true;
-      CXXThisTypeOverride = Context.getPointerType(ClassType);
-    }
   }
 
   if (Record.FunctionScopeAtPush) {

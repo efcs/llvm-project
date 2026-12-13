@@ -10,6 +10,11 @@
 template <class T, class U> constexpr bool same = false;
 template <class T> constexpr bool same<T, T> = true;
 #define SAME(...) static_assert(same<__VA_ARGS__>)
+template <class T, class U> constexpr bool require_same() {
+  static_assert(same<T, U>);
+  return true;
+}
+#define SAME_EXPR(...) require_same<__VA_ARGS__>()
 
 struct NC {};
 struct CC {};
@@ -60,9 +65,9 @@ struct T {
   bool nc(); // expected-note 2 {{'nc' declared here}}
   bool c() const;
   void f(int x) {
-    contract_assert(same<decltype(this), const T *>);
-    contract_assert(same<decltype((m)), const int &>);
-    contract_assert(same<decltype(m), int>);
+    contract_assert(SAME_EXPR(decltype(this), const T *));
+    contract_assert(SAME_EXPR(decltype((m)), const int &));
+    contract_assert(SAME_EXPR(decltype(m), int));
     contract_assert(nc()); // expected-error {{'this' argument to member function 'nc' has type 'const T', but function is not marked const}}
     contract_assert(c());
     contract_assert(++mm);
@@ -81,10 +86,10 @@ struct T {
     contract_assert([*this]() mutable { return [*this]() { SAME(decltype(this), const T *); return true; }(); }());
     contract_assert([*this]() mutable { return [*this]() mutable { SAME(decltype(this), T *); ++m; return true; }(); }());
     // A copy of '*this' captured outside of the predicate is const within it.
-    contract_assert([*this]() mutable { contract_assert(same<decltype(this), const T *>); return true; }());
-    [*this]() mutable { contract_assert(same<decltype(this), const T *>); ++m; }();
-    [this]() mutable { contract_assert(same<decltype(this), const T *>); ++m; }();
-    [&] { contract_assert(same<decltype(this), const T *>); ++m; }();
+    contract_assert([*this]() mutable { contract_assert(SAME_EXPR(decltype(this), const T *)); return true; }());
+    [*this]() mutable { contract_assert(SAME_EXPR(decltype(this), const T *)); ++m; }();
+    [this]() mutable { contract_assert(SAME_EXPR(decltype(this), const T *)); ++m; }();
+    [&] { contract_assert(SAME_EXPR(decltype(this), const T *)); ++m; }();
     // The current class of a local class does not enclose the contract assertion.
     contract_assert([] {
       struct L {
@@ -115,17 +120,17 @@ void init_captures(int x, int &ref, int *p) {
   [y = x]() mutable { contract_assert(++y); }(); // expected-error {{cannot assign to a variable captured by copy which was captured as const because it is inside a contract}}
   [&y = x]() mutable { contract_assert(++y); }(); // expected-error {{cannot assign to variable 'y' because it is considered 'const' inside of a contract}}
 
-  contract_assert(same<decltype(x), int>);
-  contract_assert(same<decltype((x)), const int &>);
-  contract_assert(same<decltype(ref), int &>);
-  contract_assert(same<decltype((ref)), const int &>);
-  contract_assert(same<decltype(p), int *>);
-  contract_assert(same<decltype((p)), int *const &>);
-  contract_assert(same<decltype(*p), int &>);
-  contract_assert(same<decltype((g)), const int &>);
-  contract_assert(same<decltype((::g)), const int &>);
-  contract_assert(same<decltype((N::n)), const int &>);
-  contract_assert(same<decltype((S::sm)), const int &>);
+  contract_assert(SAME_EXPR(decltype(x), int));
+  contract_assert(SAME_EXPR(decltype((x)), const int &));
+  contract_assert(SAME_EXPR(decltype(ref), int &));
+  contract_assert(SAME_EXPR(decltype((ref)), const int &));
+  contract_assert(SAME_EXPR(decltype(p), int *));
+  contract_assert(SAME_EXPR(decltype((p)), int *const &));
+  contract_assert(SAME_EXPR(decltype(*p), int &));
+  contract_assert(SAME_EXPR(decltype((g)), const int &));
+  contract_assert(SAME_EXPR(decltype((::g)), const int &));
+  contract_assert(SAME_EXPR(decltype((N::n)), const int &));
+  contract_assert(SAME_EXPR(decltype((S::sm)), const int &));
   contract_assert(++*p); // OK, not deep
   contract_assert(++ref); // expected-error {{cannot assign to variable 'ref' because it is considered 'const' inside of a contract}}
   contract_assert(++N::n); // expected-error {{cannot assign to variable 'n' because it is considered 'const' inside of a contract}}
@@ -172,13 +177,13 @@ void bindings(Agg agg, Tup tup) {
   contract_assert(++rb); // expected-error {{cannot assign to variable 'rb' because it is considered 'const' inside of a contract}}
   contract_assert(++t0); // expected-error {{cannot assign to variable 't0' because it is considered 'const' inside of a contract}}
   contract_assert(++rt0); // expected-error {{cannot assign to variable 'rt0' because it is considered 'const' inside of a contract}}
-  contract_assert(same<decltype(a), int> && same<decltype((a)), const int &>);
-  contract_assert(same<decltype(t0), int> && same<decltype((t0)), const int &>);
+  contract_assert(SAME_EXPR(decltype(a), int) && SAME_EXPR(decltype((a)), const int &));
+  contract_assert(SAME_EXPR(decltype(t0), int) && SAME_EXPR(decltype((t0)), const int &));
   contract_assert([=]() mutable { ++a; ++t0; return true; }());
-  contract_assert([&]() mutable { ++a; return true; }()); // expected-error {{cannot assign to a variable captured by copy in a non-mutable lambda}}
-  contract_assert([&]() mutable { ++t0; return true; }()); // expected-error {{cannot assign to a variable captured by copy in a non-mutable lambda}}
+  contract_assert([&]() mutable { ++a; return true; }()); // expected-error {{cannot assign to a variable captured by reference which was captured as const because it is inside a contract}}
+  contract_assert([&]() mutable { ++t0; return true; }()); // expected-error {{cannot assign to a variable captured by reference which was captured as const because it is inside a contract}}
   contract_assert([a]() mutable { ++a; return true; }());
-  contract_assert([&a]() mutable { ++a; return true; }()); // expected-error {{cannot assign to a variable captured by copy in a non-mutable lambda}}
+  contract_assert([&a]() mutable { ++a; return true; }()); // expected-error {{cannot assign to a variable captured by reference which was captured as const because it is inside a contract}}
   contract_assert([a]() { ++a; return true; }()); // expected-error {{cannot assign to a variable captured by copy in a non-mutable lambda}}
 }
 
@@ -215,7 +220,7 @@ template void req<int>(int);
 // Statement-expressions.
 void stmt_exprs(int x) {
   contract_assert(({ int z = 0; ++z; z; }));
-  // (A by-reference lambda capture of a statement-expression local is not covered.)
+  contract_assert(({ int z = 0; [&] { ++z; return true; }(); }));
   contract_assert(({ int z = 0; contract_assert(++z); true; })); // expected-error {{cannot assign to variable 'z' because it is considered 'const' inside of a contract}}
   contract_assert(({ ++x; true; })); // expected-error {{cannot assign to variable 'x' because it is considered 'const' inside of a contract}}
   contract_assert(({ static int sz = 0; ++sz; }));
@@ -242,9 +247,9 @@ int gi;
 template <int N, int &R, int *P, const int &CR> void nttp()
   pre(++R) // expected-error {{cannot assign to variable 'R' because it is considered 'const' inside of a contract}}
   pre(++(*P))
-  pre(same<decltype((R)), const int &>)
-  pre(same<decltype(R), int &>)
-  pre(same<decltype((CR)), const int &>)
+  pre(SAME_EXPR(decltype((R)), const int &))
+  pre(SAME_EXPR(decltype(R), int &))
+  pre(SAME_EXPR(decltype((CR)), const int &))
 {
   contract_assert(++R); // expected-error {{cannot assign to variable 'R' because it is considered 'const' inside of a contract}}
   contract_assert([] { return ++R; }()); // expected-error {{cannot assign to variable 'R' because it is considered 'const' inside of a contract}}

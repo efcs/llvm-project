@@ -2500,12 +2500,16 @@ TemplateInstantiator::TransformDeclRefExpr(DeclRefExpr *E) {
     if (NTTP->getDepth() < TemplateArgs.getNumLevels()) {
       ExprResult R = TransformTemplateParmRefExpr(E, NTTP);
       // A reference template parameter constified in a contract predicate
-      // (its reference has a const type that the parameter's does not) stays
-      // const once its argument is substituted.
+      // stays const once its argument is substituted, provided the substituted
+      // lvalue has object type (not function type).
       bool Constified =
-          E->getType().isConstQualified() &&
-          !NTTP->getType().getNonReferenceType().isConstQualified();
+          (E->getType().isConstQualified() &&
+           !NTTP->getType().getNonReferenceType().isConstQualified()) ||
+          (SemaRef.getLangOpts().Contracts &&
+           SemaRef.getCurrentContractEntry() &&
+           SemaRef.isUsageAcrossContract(NTTP));
       if (!R.isInvalid() && Constified && R.get()->isLValue() &&
+          R.get()->getType()->isObjectType() &&
           !R.get()->getType().isConstQualified())
         R = SemaRef.ImpCastExprToType(R.get(), R.get()->getType().withConst(),
                                       CK_NoOp, VK_LValue);

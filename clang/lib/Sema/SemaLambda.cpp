@@ -447,9 +447,14 @@ Sema::getCurrentMangleNumberContext(const DeclContext *DC) {
     auto *FD = const_cast<FunctionDecl *>(ContractSpecifierMangling.Function);
     if (!inTemplateInstantiation())
       for (const FunctionDecl *Prev = FD->getPreviousDecl(); Prev;
-           Prev = Prev->getPreviousDecl())
+           Prev = Prev->getPreviousDecl()) {
+        if (auto *RD = dyn_cast<CXXRecordDecl>(Prev->getLexicalDeclContext());
+            RD &&
+            RD->getTemplateSpecializationKind() == TSK_ImplicitInstantiation)
+          continue;
         if (Prev->getContracts())
           return std::make_tuple(nullptr, nullptr);
+      }
     return std::make_tuple(&Context.getContractSpecifierManglingNumberContext(
                                FD, ContractSpecifierMangling.Index),
                            FD);

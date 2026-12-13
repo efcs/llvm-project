@@ -16829,6 +16829,9 @@ TreeTransform<Derived>::TransformLambdaExpr(LambdaExpr *E) {
   // given linkage, and before the body below, which is where the checks are
   // emitted from.
   if (ContractSpecifierDecl *OldCSD = E->getCallOperator()->getContracts()) {
+    // [dcl.contract.func]: contract assertions are not part of the immediate
+    // context during substitution.
+    Sema::NonSFINAEContext _(getSema());
     SmallVector<ContractStmt *, 4> NewContracts;
     for (auto [Index, CS] : llvm::enumerate(OldCSD->contracts())) {
       // The lambda-expressions in each specifier are numbered within it.
@@ -16856,10 +16859,15 @@ TreeTransform<Derived>::TransformLambdaExpr(LambdaExpr *E) {
     if (!NewContracts.empty()) {
       if (ContractSpecifierDecl *NewCSD =
               getDerived().RebuildContractSpecifierDecl(NewContracts,
-                                                        OldCSD->getLocation()))
+                                                        OldCSD->getLocation())) {
         NewCallOperator->setContracts(NewCSD);
-      else
+        if (!NewCallOperator->isDependentContext())
+          getSema().CheckFunctionContracts(NewCallOperator,
+                                           /*IsDefinition=*/true,
+                                           /*IsInstantiation=*/true);
+      } else {
         Invalid = true;
+      }
     }
   }
 
@@ -16972,8 +16980,9 @@ TreeTransform<Derived>::SkipLambdaBody(LambdaExpr *E, Stmt *S) {
     assert(C->capturesVariable() && "unexpected kind of lambda capture");
     assert(!E->isInitCapture(C) && "implicit init-capture?");
 
-    // Transform the captured variable.
-    VarDecl *CapturedVar = cast_or_null<VarDecl>(
+    // Transform the captured variable (may be VarDecl, BindingDecl, or
+    // ContractResultBindingDecl).
+    ValueDecl *CapturedVar = cast_or_null<ValueDecl>(
         getDerived().TransformDecl(C->getLocation(), C->getCapturedVar()));
     if (!CapturedVar || CapturedVar->isInvalidDecl())
       return StmtError();

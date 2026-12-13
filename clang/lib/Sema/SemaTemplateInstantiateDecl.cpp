@@ -6188,6 +6188,38 @@ void Sema::InstantiateFunctionDefinition(SourceLocation PointOfInstantiation,
   InstantiatingTemplate Inst(*this, PointOfInstantiation, Function);
   if (Inst.isInvalid())
     return;
+
+  // Isolate any enclosing contract scope stack when instantiating an unrelated
+  // function (or a generic lambda declared outside the active contract
+  // assertion) so outer contract constification does not leak into it.
+  bool IsolateContractScopes = false;
+  if (!ContractScopeStack.empty()) {
+    const ContractScopeRecord &Top = ContractScopeStack.back();
+    bool IsLambdaInTopContract = false;
+    if (isLambdaCallOperator(Function)) {
+      const CXXRecordDecl *Closure = cast<CXXMethodDecl>(Function)->getParent();
+      if (Top.ContextAtPush && Top.ContextAtPush->Encloses(Function) &&
+          (!Top.KeywordLoc.isValid() || !Closure->getBeginLoc().isValid() ||
+           !SourceMgr.isBeforeInTranslationUnit(Closure->getBeginLoc(),
+                                                Top.KeywordLoc)))
+        IsLambdaInTopContract = true;
+    }
+    IsolateContractScopes = !IsLambdaInTopContract;
+  }
+  decltype(ContractScopeStack) SavedContractScopes;
+  decltype(ContractScopeIndexMap) SavedContractScopeIndexMap;
+  if (IsolateContractScopes) {
+    SavedContractScopes = std::move(ContractScopeStack);
+    SavedContractScopeIndexMap = std::move(ContractScopeIndexMap);
+    ContractScopeStack.clear();
+    ContractScopeIndexMap.clear();
+  }
+  llvm::scope_exit RestoreContractScopes([&] {
+    if (IsolateContractScopes) {
+      ContractScopeStack = std::move(SavedContractScopes);
+      ContractScopeIndexMap = std::move(SavedContractScopeIndexMap);
+    }
+  });
   PrettyDeclStackTraceEntry CrashInfo(Context, Function, SourceLocation(),
                                       "instantiating function definition");
 

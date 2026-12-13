@@ -1164,12 +1164,15 @@ static QualType adjustCVQualifiersForCXXThisWithinLambda(
   //  regarding capture information.
 
   // 1) Climb down the function scope info stack.
+  bool InContract = false;
   for (int I = FunctionScopes.size();
        I-- && isa<LambdaScopeInfo>(FunctionScopes[I]) &&
        (!CurLSI || !CurLSI->Lambda || CurLSI->Lambda->getDeclContext() ==
                        cast<LambdaScopeInfo>(FunctionScopes[I])->CallOperator);
        CurDC = getLambdaAwareParentOfDeclContext(CurDC)) {
     CurLSI = cast<LambdaScopeInfo>(FunctionScopes[I]);
+    if (CurLSI->isInContract())
+      InContract = true;
 
     if (!CurLSI->isCXXThisCaptured())
         continue;
@@ -1177,7 +1180,7 @@ static QualType adjustCVQualifiersForCXXThisWithinLambda(
     auto C = CurLSI->getCXXThisCapture();
 
     if (C.isCopyCapture()) {
-      if (CurLSI->lambdaCaptureShouldBeConst())
+      if (InContract || CurLSI->lambdaCaptureShouldBeConst())
         ClassType.addConst();
       return ASTCtx.getPointerType(ClassType);
     }
@@ -1216,7 +1219,7 @@ static QualType adjustCVQualifiersForCXXThisWithinLambda(
     while (Closure &&
            IsThisCaptured(Closure, IsByCopyCapture, IsConstCapture)) {
       if (IsByCopyCapture) {
-        if (IsConstCapture)
+        if (InContract || IsConstCapture)
           ClassType.addConst();
         return ASTCtx.getPointerType(ClassType);
       }
@@ -1403,45 +1406,80 @@ bool Sema::CheckCXXThisCapture(SourceLocation Loc, const bool Explicit,
   }
   if (!BuildAndDiagnose) return false;
 
-  std::optional<unsigned> MinConstificationContext;
-  if (!getContractScopes().empty())
-    MinConstificationContext = getContractScopes().front().FunctionIndex;
-
   // If we got here, then the closure at MaxFunctionScopesIndex on the
-  // FunctionScopes stack, can capture the *enclosing object*, so capture it
+  // FunctionScopes stack can capture the *enclosing object*, so capture it
   // (including implicit by-reference captures in any enclosing closures).
-
-  // In the loop below, respect the ByCopy flag only for the closure requesting
-  // the capture (i.e. first iteration through the loop below).  Ignore it for
-  // all enclosing closure's up to NumCapturingClosures (since they must be
-  // implicitly capturing the *enclosing  object* by reference (see loop
-  // above)).
   assert((!ByCopy ||
           isa<LambdaScopeInfo>(FunctionScopes[MaxFunctionScopesIndex])) &&
          "Only a lambda can capture the enclosing object (referred to by "
          "*this) by copy");
-  QualType ThisTy = getCurrentThisType();
-  for (int idx = MaxFunctionScopesIndex; NumCapturingClosures;
-       --idx, --NumCapturingClosures) {
+
+  // Walk outward-to-inward so each closure's capture type reflects only the
+  // contract boundaries between the enclosing 'this' source and that closure,
+  // without leaking across [*this] copy captures or local-class boundaries and
+  // without constifying a [*this] copy-capture FieldDecl.
+  int StartIdx = MaxFunctionScopesIndex - static_cast<int>(NumCapturingClosures) + 1;
+  QualType BaseThisTy;
+  bool CrossedContract = false;
+  if (StartIdx > 0) {
+    FunctionScopeInfo *PrevFSI = FunctionScopes[StartIdx - 1];
+    if (auto *PrevCSI = dyn_cast<CapturingScopeInfo>(PrevFSI);
+        PrevCSI && PrevCSI->isCXXThisCaptured()) {
+      const Capture &PrevCap = PrevCSI->getCXXThisCapture();
+      if (PrevCap.isCopyCapture()) {
+        QualType Pointee = PrevCap.getCaptureType();
+        if (auto *PrevLSI = dyn_cast<LambdaScopeInfo>(PrevCSI);
+            PrevLSI && PrevLSI->lambdaCaptureShouldBeConst())
+          Pointee.addConst();
+        BaseThisTy = Context.getPointerType(Pointee);
+      } else {
+        BaseThisTy = PrevCap.getCaptureType();
+      }
+    }
+    CrossedContract = PrevFSI->isInContract();
+  } else if (const ContractScopeRecord *CSR = getCurrentContractEntry()) {
+    // Out-of-line declarator contract (parsed outside any FunctionScopeInfo).
+    if (CSR->FunctionScopeAtPush == nullptr)
+      CrossedContract = true;
+  }
+
+  if (BaseThisTy.isNull()) {
+    DeclContext *DC = getFunctionLevelDeclContext();
+    BaseThisTy = CXXThisTypeOverride;
+    if (auto *Method = dyn_cast<CXXMethodDecl>(DC)) {
+      if (Method->isImplicitObjectMemberFunction())
+        BaseThisTy = Method->getThisType().getNonReferenceType();
+    }
+    if (BaseThisTy.isNull() &&
+        isLambdaCallWithImplicitObjectParameter(CurContext) &&
+        inTemplateInstantiation() && isa<CXXRecordDecl>(DC)) {
+      CanQualType ClassTy = Context.getCanonicalTagType(cast<CXXRecordDecl>(DC));
+      BaseThisTy = Context.getPointerType(ClassTy);
+    }
+  }
+  assert(!BaseThisTy.isNull() && "expected valid enclosing 'this' type");
+
+  // Respect ByCopy only for the innermost closure requesting the capture;
+  // enclosing closures implicitly capture 'this' by reference.
+  for (int idx = StartIdx; idx <= MaxFunctionScopesIndex; ++idx) {
     CapturingScopeInfo *CSI = cast<CapturingScopeInfo>(FunctionScopes[idx]);
-    // An enclosing block or captured region can only capture the pointer.
-    bool CaptureByCopy = ByCopy && isa<LambdaScopeInfo>(CSI);
+    bool CaptureByCopy =
+        (idx == MaxFunctionScopesIndex) && ByCopy && isa<LambdaScopeInfo>(CSI);
 
-    // The type of the corresponding data member (not a 'this' pointer if 'by
-    // copy').
-    QualType CaptureType = CaptureByCopy ? ThisTy->getPointeeType() : ThisTy;
-
-    // Or if we're capturing this by reference and there's an intervening
-    // contract, we need to capture the constified version of the 'this' object.
-    if (!CaptureByCopy && MinConstificationContext &&
-        static_cast<unsigned>(idx) > *MinConstificationContext) {
-      assert(!ThisTy.isNull());
+    QualType CaptureType;
+    if (CaptureByCopy) {
+      CaptureType = BaseThisTy->getPointeeType();
+    } else if (CrossedContract) {
       CaptureType =
-          Context.getPointerType(CaptureType->getPointeeType().withConst());
+          Context.getPointerType(BaseThisTy->getPointeeType().withConst());
+    } else {
+      CaptureType = BaseThisTy;
     }
 
-    bool isNested = NumCapturingClosures > 1;
+    bool isNested = idx < MaxFunctionScopesIndex;
     CSI->addThisCapture(isNested, Loc, CaptureType, CaptureByCopy);
+    if (CSI->isInContract())
+      CrossedContract = true;
   }
   return false;
 }
