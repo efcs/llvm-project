@@ -53,8 +53,11 @@ static_assert(__cxxabiv1::__cxa_field_direct_ptr_bit == 0x80, "");
 static_assert(__cxxabiv1::__cxa_vendor_generic == 0x0, "");
 static_assert(__cxxabiv1::__cxa_vendor_clang == 0x2, "");
 
+static_assert(__cxxabiv1::__cxa_semantic_is_terminating(__cxxabiv1::__cxa_es_unspecified), "");
+static_assert(!__cxxabiv1::__cxa_semantic_is_terminating(__cxxabiv1::__cxa_es_ignore), "");
 static_assert(__cxxabiv1::__cxa_semantic_is_terminating(__cxxabiv1::__cxa_es_enforce), "");
 static_assert(__cxxabiv1::__cxa_semantic_is_terminating(__cxxabiv1::__cxa_es_quick_enforce), "");
+static_assert(__cxxabiv1::__cxa_semantic_is_terminating(0x05), "");
 static_assert(!__cxxabiv1::__cxa_semantic_is_terminating(__cxxabiv1::__cxa_es_observe), "");
 static_assert(!__cxxabiv1::__cxa_semantic_is_terminating(__cxxabiv1::__cxa_es_noexcept_observe), "");
 static_assert(__cxxabiv1::__cxa_semantic_is_terminating(__cxxabiv1::__cxa_es_noexcept_enforce), "");

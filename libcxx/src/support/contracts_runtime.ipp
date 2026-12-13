@@ -46,6 +46,9 @@ using namespace __cxxabiv1;
 
 namespace {
 
+// Upper bound on chain length to prevent infinite loops on cyclic chains.
+constexpr size_t kMaxChainDepth = 256;
+
 inline const __cxa_contract_data_block*
 read_next_block(const __cxa_contract_data_block* block) noexcept {
   const __cxa_contract_data_block* next = nullptr;
@@ -61,21 +64,45 @@ next_block(const __cxa_contract_data_block* block, uint8_t table_version) noexce
   return read_next_block(block);
 }
 
-inline const void*
-resolve_field_entry(const __cxa_contract_data_block* block, const __cxa_descriptor_table_t* desc, uint8_t idx) noexcept {
-  const __cxa_descriptor_data_t* data = desc->__data();
-  if ((desc->__field_ids_[idx] & __cxa_field_direct_ptr_bit) != 0)
-    return data[idx].__pointer_;
-  return reinterpret_cast<const char*>(block) + data[idx].__offset_;
+inline size_t descriptor_data_offset(uint8_t num_entries) noexcept {
+  constexpr size_t align = alignof(__cxa_descriptor_data_t);
+  return (2u + static_cast<size_t>(num_entries) + align - 1u) & ~(align - 1u);
+}
+
+inline const void* resolve_field_entry(
+    const __cxa_contract_data_block* block,
+    const uint8_t* desc_bytes,
+    uint8_t table_version,
+    uint8_t num_entries,
+    uint8_t idx) noexcept {
+  const uint8_t* entry_bytes =
+      desc_bytes + descriptor_data_offset(num_entries) + static_cast<size_t>(idx) * sizeof(__cxa_descriptor_data_t);
+  uint8_t field_id = desc_bytes[2u + static_cast<size_t>(idx)];
+  if ((field_id & __cxa_field_direct_ptr_bit) != 0) {
+    const void* ptr = nullptr;
+    std::memcpy(&ptr, entry_bytes, sizeof(ptr));
+    return ptr;
+  }
+  uintptr_t off = 0;
+  std::memcpy(&off, entry_bytes, sizeof(off));
+  uintptr_t min_off = ((table_version & 1u) != 0) ? (2u * sizeof(uintptr_t)) : sizeof(uintptr_t);
+  if (off < min_off)
+    return nullptr;
+  return reinterpret_cast<const uint8_t*>(block) + off;
 }
 
 const void* find_in_single_block(
-    const __cxa_contract_data_block* block, const __cxa_descriptor_table_t* desc, uint8_t field_id) noexcept {
-  for (uint8_t i = 0; i < desc->__num_entries_; ++i) {
-    if (desc->__field_ids_[i] == field_id)
-      return resolve_field_entry(block, desc, i);
+    const __cxa_contract_data_block* block, const uint8_t* desc_bytes, uint8_t table_version, uint8_t field_id) noexcept {
+  uint8_t num_entries = desc_bytes[1];
+  for (uint8_t i = 0; i < num_entries; ++i) {
+    if (desc_bytes[2u + static_cast<size_t>(i)] == field_id)
+      return resolve_field_entry(block, desc_bytes, table_version, num_entries, i);
   }
   return nullptr;
+}
+
+inline bool is_reserved_field_id(uint8_t id) noexcept {
+  return id == 0 || id == __cxa_field_std_offset_escape || id == __cxa_field_std_ptr_escape;
 }
 
 const void* find_field_impl(
@@ -85,35 +112,61 @@ const void* find_field_impl(
     const uint8_t* ids,
     uint8_t num_ids,
     uint8_t* matched_id) noexcept {
-  for (const __cxa_contract_data_block* block = chain; block;) {
-    const __cxa_descriptor_table_t* desc = __cxa_block_descriptor(block);
-    if (!desc) {
+  if (!ids || num_ids == 0 || (match_vendor && vendor_id == __cxa_vendor_escape)) {
+    if (matched_id)
+      *matched_id = 0;
+    return nullptr;
+  }
+
+  const __cxa_contract_data_block* block = chain;
+  for (size_t depth = 0; block && depth < kMaxChainDepth; ++depth) {
+    uintptr_t raw = 0;
+    std::memcpy(&raw, block, sizeof(raw));
+    if (raw == 0) {
       // A chained block with descriptor == nullptr contributes no fields and is skipped.
-      block = read_next_block(block);
+      const __cxa_contract_data_block* next = read_next_block(block);
+      if (next == block)
+        break;
+      block = next;
       continue;
     }
-    uint8_t ver = desc->__table_version();
+    const __cxa_descriptor_table_t* desc = __cxa_block_descriptor(block);
+    if (!desc)
+      break;
+    const uint8_t* desc_bytes = reinterpret_cast<const uint8_t*>(desc);
+    uint8_t header            = desc_bytes[0];
+    uint8_t ver               = header >> 4;
     if (ver == 0 || ver == 0x0F)
       break;
+    uint8_t desc_vendor = header & 0x0Fu;
+    uint8_t num_entries = desc_bytes[1];
 
-    if (!match_vendor || desc->__vendor_id() == vendor_id) {
+    if (!match_vendor || (desc_vendor != __cxa_vendor_escape && desc_vendor == vendor_id)) {
       // Walk blocks head-to-tail (first-block-wins), checking ids[] in caller
       // preference order within each block.
       for (uint8_t j = 0; j < num_ids; ++j) {
-        uint8_t want        = ids[j];
+        uint8_t want = ids[j];
+        if (is_reserved_field_id(want))
+          continue;
         bool is_vendor_flag = (want & __cxa_field_vendor_bit) != 0;
         if (is_vendor_flag != match_vendor)
           continue;
-        for (uint8_t i = 0; i < desc->__num_entries_; ++i) {
-          if (desc->__field_ids_[i] == want) {
+        for (uint8_t i = 0; i < num_entries; ++i) {
+          if (desc_bytes[2u + static_cast<size_t>(i)] == want) {
+            const void* resolved = resolve_field_entry(block, desc_bytes, ver, num_entries, i);
+            if (!resolved)
+              continue;
             if (matched_id)
               *matched_id = want;
-            return resolve_field_entry(block, desc, i);
+            return resolved;
           }
         }
       }
     }
-    block = next_block(block, ver);
+    const __cxa_contract_data_block* next = next_block(block, ver);
+    if (next == block)
+      break;
+    block = next;
   }
   if (matched_id)
     *matched_id = 0;
@@ -149,14 +202,20 @@ const char* find_string(const __cxa_contract_data_block* chain, uint8_t rel32_id
   if (!p)
     return nullptr;
   if (matched == rel32_id) {
-    int32_t rel = *static_cast<const int32_t*>(p);
-    return rel != 0 ? reinterpret_cast<const char*>(p) + rel : nullptr;
+    int32_t rel = 0;
+    std::memcpy(&rel, p, sizeof(rel));
+    if (rel == 0)
+      return nullptr;
+    uintptr_t addr = reinterpret_cast<uintptr_t>(p) + static_cast<uintptr_t>(static_cast<intptr_t>(rel));
+    return addr != 0 ? reinterpret_cast<const char*>(addr) : nullptr;
   }
-  return *static_cast<const char* const*>(p);
+  const char* s = nullptr;
+  std::memcpy(&s, p, sizeof(s));
+  return s;
 }
 
-const __cxa_source_location* find_location(const __cxa_contract_data_block* chain) noexcept {
-  static constexpr uint8_t ids[3] = {
+bool find_location(const __cxa_contract_data_block* chain, __cxa_source_location& out) noexcept {
+  constexpr uint8_t ids[3] = {
       __cxa_field_source_location_rel32,
       __cxa_field_source_location_ptr,
       __cxa_field_source_location,
@@ -164,22 +223,29 @@ const __cxa_source_location* find_location(const __cxa_contract_data_block* chai
   uint8_t matched = 0;
   const void* p   = __cxa_find_field(chain, ids, 3, &matched);
   if (!p)
-    return nullptr;
+    return false;
+  const void* loc_bytes = nullptr;
   if (matched == __cxa_field_source_location_rel32) {
-    int32_t rel = *static_cast<const int32_t*>(p);
-    return rel != 0 ? reinterpret_cast<const __cxa_source_location*>(reinterpret_cast<const uint8_t*>(p) + rel)
-                    : nullptr;
+    int32_t rel = 0;
+    std::memcpy(&rel, p, sizeof(rel));
+    if (rel == 0)
+      return false;
+    uintptr_t addr = reinterpret_cast<uintptr_t>(p) + static_cast<uintptr_t>(static_cast<intptr_t>(rel));
+    if (addr == 0)
+      return false;
+    loc_bytes = reinterpret_cast<const void*>(addr);
+  } else if (matched == __cxa_field_source_location_ptr) {
+    const __cxa_source_location* ptr = nullptr;
+    std::memcpy(&ptr, p, sizeof(ptr));
+    loc_bytes = ptr;
+  } else {
+    loc_bytes = p;
   }
-  if (matched == __cxa_field_source_location_ptr)
-    return *static_cast<const __cxa_source_location* const*>(p);
-  return static_cast<const __cxa_source_location*>(p);
+  if (!loc_bytes)
+    return false;
+  std::memcpy(&out, loc_bytes, sizeof(out));
+  return true;
 }
-
-// std::contracts::contract_violation holds nothing but the chain pointer, so
-// this has the same layout and the handlers can be called with its address.
-struct violation_t {
-  const __cxa_contract_data_block* chain;
-};
 
 //===----------------------------------------------------------------------===//
 // Override blocks
@@ -248,14 +314,14 @@ __handle_contract_violation(const void* violation);
 // The dispatch.
 namespace {
 
-void call_handler(const violation_t& violation) {
+void call_handler(const void* violation) {
 #if defined(_LIBCPP_OBJECT_FORMAT_MACHO) || defined(_LIBCPP_OBJECT_FORMAT_COFF)
-  __handle_contract_violation(&violation);
+  __handle_contract_violation(violation);
 #else
   if (&__handle_contract_violation)
-    __handle_contract_violation(&violation);
+    __handle_contract_violation(violation);
   else
-    __contract_invoke_default_handler(&violation);
+    __contract_invoke_default_handler(violation);
 #endif
 }
 
@@ -265,32 +331,51 @@ void call_handler(const violation_t& violation) {
 
 // Dispatch a violation to any stacked per-assertion local handlers, then the
 // global handler, and terminate via std::abort() if the semantic is
-// terminating (including future odd extension semantics >= 0x06).
+// terminating (including future odd extension semantics >= 0x06 and
+// unspecified/reserved semantics).
 void dispatch(const __cxa_contract_data_block* chain, uint8_t semantic) {
-  violation_t violation = {chain};
+  // Store the chain pointer in raw aligned bytes rather than a distinct
+  // wrapper struct so LTO TBAA cannot treat it as non-aliasing with
+  // std::contracts::contract_violation across the C-linkage handler boundary.
+  alignas(const __cxa_contract_data_block*) unsigned char violation[sizeof(chain)];
+  std::memcpy(violation, &chain, sizeof(chain));
 
-  bool handled_locally = false;
-  for (const __cxa_contract_data_block* b = chain; b;) {
-    const __cxa_descriptor_table_t* desc = __cxa_block_descriptor(b);
-    if (!desc) {
-      b = read_next_block(b);
+  bool handled_locally               = false;
+  const __cxa_contract_data_block* b = chain;
+  for (size_t depth = 0; b && depth < kMaxChainDepth; ++depth) {
+    uintptr_t raw = 0;
+    std::memcpy(&raw, b, sizeof(raw));
+    if (raw == 0) {
+      const __cxa_contract_data_block* next = read_next_block(b);
+      if (next == b)
+        break;
+      b = next;
       continue;
     }
-    uint8_t ver = desc->__table_version();
+    const __cxa_descriptor_table_t* desc = __cxa_block_descriptor(b);
+    if (!desc)
+      break;
+    const uint8_t* desc_bytes = reinterpret_cast<const uint8_t*>(desc);
+    uint8_t ver               = desc_bytes[0] >> 4;
     if (ver == 0 || ver == 0x0F)
       break;
-    if (const void* fn_p = find_in_single_block(b, desc, __cxa_field_local_handler)) {
-      auto local_fn = *static_cast<const __cxa_local_handler_fn_t*>(fn_p);
+    if (const void* fn_p = find_in_single_block(b, desc_bytes, ver, __cxa_field_local_handler)) {
+      __cxa_local_handler_fn_t local_fn = nullptr;
+      std::memcpy(&local_fn, fn_p, sizeof(local_fn));
       if (local_fn) {
-        const void* lbl_p = find_in_single_block(b, desc, __cxa_field_label_ptr);
-        const void* label = lbl_p ? *static_cast<const void* const*>(lbl_p) : nullptr;
-        if (local_fn(label, &violation) != 0) {
+        const void* label = nullptr;
+        if (const void* lbl_p = find_in_single_block(b, desc_bytes, ver, __cxa_field_label_ptr))
+          std::memcpy(&label, lbl_p, sizeof(label));
+        if (local_fn(label, violation) != 0) {
           handled_locally = true;
           break;
         }
       }
     }
-    b = next_block(b, ver);
+    const __cxa_contract_data_block* next = next_block(b, ver);
+    if (next == b)
+      break;
+    b = next;
   }
 
   if (!handled_locally)
@@ -369,48 +454,66 @@ const char* kind_name(uint8_t kind) noexcept {
 
 // The diagnostic is "file:line: kind(comment) failed", or "exited via
 // exception" for a predicate whose evaluation exited via an exception.  Empty
-// location or comment fields are omitted.
+// location or comment fields are omitted.  Emitted in a single fprintf call so
+// concurrent violations do not interleave mid-line and without heap allocation.
 extern "C" _LIBCPP_CONTRACTS_RUNTIME_VIS void __contract_invoke_default_handler(const void* violation) noexcept {
-  const __cxa_contract_data_block* chain = static_cast<const violation_t*>(violation)->chain;
+  const __cxa_contract_data_block* chain = nullptr;
+  if (violation)
+    std::memcpy(&chain, violation, sizeof(chain));
 
   const char* file = "";
   uint32_t line    = 0;
-  if (const __cxa_source_location* loc = find_location(chain)) {
-    file = loc->__file_name_ ? loc->__file_name_ : "";
-    line = loc->__line_;
+  __cxa_source_location loc{};
+  if (find_location(chain, loc)) {
+    file = loc.__file_name_ ? loc.__file_name_ : "";
+    line = loc.__line_;
   }
-  if (*file)
-    std::fprintf(stderr, "%s:%u: ", file, static_cast<unsigned>(line));
-  else if (line != 0)
-    std::fprintf(stderr, "line %u: ", static_cast<unsigned>(line));
 
   const char* kind =
       kind_name(__cxa_find_field_value<uint8_t>(chain, __cxa_field_assertion_kind, __cxa_ak_unspecified));
   const char* comment = find_string(chain, __cxa_field_comment_rel32, __cxa_field_comment);
-  if (comment && *comment && kind)
-    std::fprintf(stderr, "%s(%s)", kind, comment);
-  else if (comment && *comment)
-    std::fputs(comment, stderr);
-  else if (kind)
-    std::fputs(kind, stderr);
-  else
-    std::fputs("contract violation", stderr);
+  const char* subj1   = "contract violation";
+  const char* subj2   = "";
+  const char* subj3   = "";
+  const char* subj4   = "";
+  if (comment && *comment && kind) {
+    subj1 = kind;
+    subj2 = "(";
+    subj3 = comment;
+    subj4 = ")";
+  } else if (comment && *comment) {
+    subj1 = comment;
+  } else if (kind) {
+    subj1 = kind;
+  }
 
+  const char* mode_str = "";
   switch (__cxa_find_field_value<uint8_t>(chain, __cxa_field_detection_mode, __cxa_dm_unspecified)) {
   case __cxa_dm_predicate_false:
-    std::fputs(" failed", stderr);
+    mode_str = " failed";
     break;
   case __cxa_dm_evaluation_exception:
-    std::fputs(" exited via exception", stderr);
+    mode_str = " exited via exception";
     break;
   default:
     break;
   }
-  if (const char* msg = find_string(chain, __cxa_field_message_rel32, __cxa_field_message)) {
-    if (*msg)
-      std::fprintf(stderr, ": %s", msg);
-  }
-  std::fputc('\n', stderr);
+
+  const char* msg     = find_string(chain, __cxa_field_message_rel32, __cxa_field_message);
+  const char* msg_sep = (msg && *msg) ? ": " : "";
+  const char* msg_str = (msg && *msg) ? msg : "";
+
+  if (*file)
+    std::fprintf(
+        stderr, "%s:%u: %s%s%s%s%s%s%s\n", file, static_cast<unsigned>(line), subj1, subj2, subj3, subj4, mode_str,
+        msg_sep, msg_str);
+  else if (line != 0)
+    std::fprintf(
+        stderr, "line %u: %s%s%s%s%s%s%s\n", static_cast<unsigned>(line), subj1, subj2, subj3, subj4, mode_str,
+        msg_sep, msg_str);
+  else
+    std::fprintf(stderr, "%s%s%s%s%s%s%s\n", subj1, subj2, subj3, subj4, mode_str, msg_sep, msg_str);
+
   std::fflush(stderr);
 }
 
@@ -420,7 +523,11 @@ extern "C" _LIBCPP_CONTRACTS_RUNTIME_VIS void __contract_invoke_default_handler(
 
 extern "C" _LIBCPP_CONTRACTS_RUNTIME_VIS void __cxa_contract_violation(const void* data) {
   const __cxa_contract_data_block* chain = static_cast<const __cxa_contract_data_block*>(data);
-  dispatch(chain, universal_semantic(chain));
+  uint8_t semantic                       = universal_semantic(chain);
+  if (semantic == __cxa_es_noexcept_observe || semantic == __cxa_es_noexcept_enforce)
+    dispatch_noexcept(chain, semantic);
+  else
+    dispatch(chain, semantic);
 }
 
 extern "C" _LIBCPP_CONTRACTS_RUNTIME_VIS void __cxa_contract_violation_noexcept(const void* data) noexcept {

@@ -1188,15 +1188,28 @@ public:
   }
 
   void printLeft(OutputBuffer &OB) const override {
-    unsigned long long Position = 1;
-    if (!Number.empty()) {
-      Position = 0;
-      for (char C : Number)
-        Position = Position * 10 + static_cast<unsigned long long>(C - '0');
-      Position += 2;
-    }
     OB += "{contract#";
-    OB << Position;
+    if (Number.empty()) {
+      OB += '1';
+    } else {
+      constexpr unsigned long long MaxULL = ~0ULL;
+      unsigned long long Position = 0;
+      bool Overflow = false;
+      for (char C : Number) {
+        unsigned long long Digit = static_cast<unsigned long long>(C - '0');
+        if (Position > (MaxULL - Digit) / 10) {
+          Overflow = true;
+          break;
+        }
+        Position = Position * 10 + Digit;
+      }
+      if (!Overflow && Position <= MaxULL - 2) {
+        OB << (Position + 2);
+      } else {
+        OB += Number;
+        OB += "+2";
+      }
+    }
     OB += "}::";
     Entity->print(OB);
   }
@@ -3188,7 +3201,7 @@ Node *AbstractManglingParser<Derived, Alloc>::parseLocalName(NameState *State) {
   // block literal, static local variable or local type):
   //   Ec [<contract-specifier number>] _ <entity name> [<discriminator>]
   // (proposed; no operator name has '_' or a digit as its second character).
-  if (look() == 'c' && (look(1) == '_' || std::isdigit(look(1)))) {
+  if (look() == 'c' && (look(1) == '_' || (look(1) >= '0' && look(1) <= '9'))) {
     ++First;
     std::string_view Number = parseNumber();
     if (!consumeIf('_'))

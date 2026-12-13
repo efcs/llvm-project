@@ -29766,6 +29766,7 @@
 {"_ZZ1fiEc0_N1S1gEv", "f(int)::{contract#2}::S::g()"},
 {"_ZZ1fiEc0_N1S1gE_0v", "f(int)::{contract#2}::S::g()"},
 {"_ZZZ1miENKUliE_clEiEc_1n", "m(int)::'lambda'(int)::operator()(int) const::{contract#1}::n"},
+{"_ZZ1fiEc99999999999999999999999999_1n", "f(int)::{contract#99999999999999999999999999+2}::n"},
 {"_Z3fooPM2ABi", "foo(int AB::**)"},
 {"_Z1rM1GFivEMS_KFivES_M1HFivES1_4whatIKS_E5what2IS8_ES3_", "r(int (G::*)(), int (G::*)() const, G, int (H::*)(), int (G::*)(), what<G const>, what2<G const>, int (G::*)() const)"},
 {"_Z1fPU11objcproto1A11objc_object", "f(id<A>)"},

@@ -52,7 +52,11 @@ namespace __cxxabiv1 {
 // The source location of an assertion.  Matches the layout of
 // std::source_location::__impl in libc++ and libstdc++, enabling zero-copy
 // construction of std::source_location.
+#  if __has_attribute(__may_alias__)
+struct __attribute__((__may_alias__)) __cxa_source_location {
+#  else
 struct __cxa_source_location {
+#  endif
   const char* __file_name_;
   const char* __function_name_;
   __UINT32_TYPE__ __line_;
@@ -86,10 +90,11 @@ enum __cxa_evaluation_semantic_t : __UINT8_TYPE__ {
 };
 
 // Forward-compatible termination classification: C++26 values 1..4 match 1:1,
-// and all extension semantics >= 0x06 encode termination in bit 0 (odd =
-// terminating, even = non-terminating) so older runtimes fail closed.
+// all extension semantics >= 0x06 encode termination in bit 0 (odd =
+// terminating, even = non-terminating), and unspecified/reserved values
+// (0x00, 0x05) fail closed so missing or unrecognized semantics terminate.
 _LIBCPP_HIDE_FROM_ABI inline constexpr bool __cxa_semantic_is_terminating(__UINT8_TYPE__ __sem) noexcept {
-  return __sem == __cxa_es_enforce || __sem == __cxa_es_quick_enforce || (__sem >= 0x06 && (__sem & 0x01) != 0);
+  return __sem != __cxa_es_ignore && __sem != __cxa_es_observe && !(__sem >= 0x06 && (__sem & 0x01) == 0);
 }
 
 enum __cxa_detection_mode_t : __UINT8_TYPE__ {
@@ -186,16 +191,24 @@ struct __cxa_contract_data_block {
 
 _LIBCPP_HIDE_FROM_ABI inline const __cxa_descriptor_table_t*
 __cxa_block_descriptor(const __cxa_contract_data_block* __block) noexcept {
+  if (!__block)
+    return nullptr;
   __UINTPTR_TYPE__ __raw = 0;
   __builtin_memcpy(&__raw, __block, sizeof(__raw));
   if (__raw == 0)
     return nullptr;
+  __UINTPTR_TYPE__ __addr = 0;
   if (__raw & static_cast<__UINTPTR_TYPE__>(1)) {
     __INTPTR_TYPE__ __off = static_cast<__INTPTR_TYPE__>(__raw & ~static_cast<__UINTPTR_TYPE__>(1));
-    return reinterpret_cast<const __cxa_descriptor_table_t*>(
-        reinterpret_cast<const __UINT8_TYPE__*>(__block) + __off);
+    if (__off == 0)
+      return nullptr;
+    __addr = reinterpret_cast<__UINTPTR_TYPE__>(__block) + static_cast<__UINTPTR_TYPE__>(__off);
+  } else {
+    __addr = __raw;
   }
-  return reinterpret_cast<const __cxa_descriptor_table_t*>(__raw);
+  if (__addr == 0 || (__addr & (alignof(__cxa_descriptor_data_t) - 1u)) != 0)
+    return nullptr;
+  return reinterpret_cast<const __cxa_descriptor_table_t*>(__addr);
 }
 
 // Chain walking: walks the chain head to tail looking for standard field IDs
@@ -220,9 +233,13 @@ __cxa_find_vendor_field(const __cxa_contract_data_block* __chain,
 template <typename _Tp>
 _LIBCPP_HIDE_FROM_ABI _Tp __cxa_find_field_value(
     const __cxa_contract_data_block* __chain, __UINT8_TYPE__ __field_id, _Tp __default_value) noexcept {
+  static_assert(__is_trivially_copyable(_Tp), "__cxa_find_field_value requires a trivially copyable type");
   const void* __p = __cxa_find_field(__chain, &__field_id, 1, nullptr);
-  if (__p)
-    return *static_cast<const _Tp*>(__p);
+  if (__p) {
+    _Tp __val = __default_value;
+    __builtin_memcpy(&__val, __p, sizeof(_Tp));
+    return __val;
+  }
   return __default_value;
 }
 

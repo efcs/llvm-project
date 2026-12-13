@@ -21,6 +21,19 @@
 using namespace std::contracts;
 using namespace __cxxabiv1;
 
+static_assert(__is_standard_layout(contract_violation) &&
+                  sizeof(contract_violation) == sizeof(const __cxa_contract_data_block*) &&
+                  alignof(contract_violation) == alignof(const __cxa_contract_data_block*),
+              "std::contracts::contract_violation must match the ABI single-pointer layout");
+static_assert(__is_standard_layout(__cxa_source_location) &&
+                  sizeof(__cxa_source_location) == 2 * sizeof(const char*) + 2 * sizeof(__UINT32_TYPE__) &&
+                  __builtin_offsetof(__cxa_source_location, __file_name_) == 0 &&
+                  __builtin_offsetof(__cxa_source_location, __function_name_) == sizeof(const char*) &&
+                  __builtin_offsetof(__cxa_source_location, __line_) == 2 * sizeof(const char*) &&
+                  __builtin_offsetof(__cxa_source_location, __column_) ==
+                      2 * sizeof(const char*) + sizeof(__UINT32_TYPE__),
+              "__cxa_source_location must match std::source_location::__impl layout");
+
 void std::contracts::invoke_default_contract_violation_handler(const contract_violation& violation) noexcept {
   __contract_invoke_default_handler(&violation);
 }

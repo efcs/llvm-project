@@ -86,6 +86,7 @@ const unsigned NEF = sizeof(fp_literal_cases[0].expecting) / sizeof(fp_literal_c
 const char* invalid_cases[] = {
     // clang-format off
     "_ZIPPreEncode",
+    "_ZZ1fiEc\x80_1n",
     "Agentt",
     "NSoERj5E=Y1[uM:ga",
     "Aon_PmKVPDk7?fg4XP5smMUL6;<WsI_mgbf23cCgsHbT<l8EE\0uVRkNOoXDrgdA4[8IU>Vl<>IL8ayHpiVDDDXTY;^o9;i",

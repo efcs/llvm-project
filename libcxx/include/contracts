@@ -32,7 +32,7 @@ namespace std::contracts {
 
   class contract_violation;
 
-  void invoke_default_contract_violation_handler(const contract_violation&);
+  void invoke_default_contract_violation_handler(const contract_violation&) noexcept;
 
   namespace controls {
     inline constexpr unspecified enforced = unspecified; // since C++26 (P4451)
@@ -112,22 +112,28 @@ public:
 
   _LIBCPP_HIDE_FROM_ABI const char* comment() const noexcept {
     using namespace __cxxabiv1;
-    static constexpr __UINT8_TYPE__ __ids[2] = {__cxa_field_comment_rel32, __cxa_field_comment};
-    __UINT8_TYPE__ __matched                 = 0;
-    const void* __p                          = __cxa_find_field(__chain_, __ids, 2, &__matched);
+    constexpr __UINT8_TYPE__ __ids[2] = {__cxa_field_comment_rel32, __cxa_field_comment};
+    __UINT8_TYPE__ __matched          = 0;
+    const void* __p                   = __cxa_find_field(__chain_, __ids, 2, &__matched);
     if (!__p)
       return "";
     if (__matched == __cxa_field_comment_rel32) {
-      __INT32_TYPE__ __rel = *static_cast<const __INT32_TYPE__*>(__p);
-      return __rel != 0 ? reinterpret_cast<const char*>(__p) + __rel : "";
+      __INT32_TYPE__ __rel = 0;
+      __builtin_memcpy(&__rel, __p, sizeof(__rel));
+      if (__rel == 0)
+        return "";
+      __UINTPTR_TYPE__ __addr =
+          reinterpret_cast<__UINTPTR_TYPE__>(__p) + static_cast<__UINTPTR_TYPE__>(static_cast<__INTPTR_TYPE__>(__rel));
+      return __addr != 0 ? reinterpret_cast<const char*>(__addr) : "";
     }
-    const char* __s = *static_cast<const char* const*>(__p);
+    const char* __s = nullptr;
+    __builtin_memcpy(&__s, __p, sizeof(__s));
     return __s ? __s : "";
   }
 
   _LIBCPP_HIDE_FROM_ABI std::source_location location() const noexcept {
     using namespace __cxxabiv1;
-    static constexpr __UINT8_TYPE__ __ids[3] = {
+    constexpr __UINT8_TYPE__ __ids[3] = {
         __cxa_field_source_location_rel32,
         __cxa_field_source_location_ptr,
         __cxa_field_source_location,
@@ -138,14 +144,20 @@ public:
       return std::source_location{};
     const __cxa_source_location* __loc = nullptr;
     if (__matched == __cxa_field_source_location_rel32) {
-      __INT32_TYPE__ __rel = *static_cast<const __INT32_TYPE__*>(__p);
-      if (__rel != 0)
-        __loc = reinterpret_cast<const __cxa_source_location*>(reinterpret_cast<const __UINT8_TYPE__*>(__p) + __rel);
+      __INT32_TYPE__ __rel = 0;
+      __builtin_memcpy(&__rel, __p, sizeof(__rel));
+      if (__rel != 0) {
+        __UINTPTR_TYPE__ __addr = reinterpret_cast<__UINTPTR_TYPE__>(__p) +
+                                  static_cast<__UINTPTR_TYPE__>(static_cast<__INTPTR_TYPE__>(__rel));
+        __loc = reinterpret_cast<const __cxa_source_location*>(__addr);
+      }
     } else if (__matched == __cxa_field_source_location_ptr) {
-      __loc = *static_cast<const __cxa_source_location* const*>(__p);
+      __builtin_memcpy(&__loc, __p, sizeof(__loc));
     } else {
       __loc = static_cast<const __cxa_source_location*>(__p);
     }
+    if (__loc && (reinterpret_cast<__UINTPTR_TYPE__>(__loc) & (alignof(__cxa_source_location) - 1u)) != 0)
+      __loc = nullptr;
     return __loc ? std::source_location::__create_from_pointer(__loc) : std::source_location{};
   }
 
