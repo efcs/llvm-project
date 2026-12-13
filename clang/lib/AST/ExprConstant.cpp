@@ -4457,6 +4457,7 @@ void PredicateRollback::restoreInPlace(APValue &Dst, const APValue &Src) {
 
 PredicateRollback::~PredicateRollback() {
   Info.Rollback = Outer;
+  discardNewAllocations();
   for (auto &[Object, Value] : Saved)
     restoreInPlace(*Object, Value);
   for (auto &[DA, Alloc] : SavedHeap) {
@@ -4965,20 +4966,21 @@ static CompleteObject findCompleteObject(EvalInfo &Info, const Expr *E,
     // This is the object whose initializer we're evaluating, so its lifetime
     // started in the current evaluation.
     BaseVal = Info.EvaluatingDeclValue;
-  } else if (const ValueDecl *D = LVal.Base.dyn_cast<const ValueDecl *>()) {
-
-    // Allow reading the result of a function call inside a post contract.
-    // FIXME: There's more validation that needs to be done here.
-    if (auto *RND = dyn_cast<ContractResultBindingDecl>(D); RND) {
-      APValue *Val = Frame->getTemporary(RND, LVal.Base.getVersion());
-
-      if (!Val) {
-        Info.CCEDiag(RND->getLocation(),
-                     diag::note_invalid_subexpr_in_const_expr);
-        return CompleteObject();
-      }
-      return CompleteObject(LVal.Base, Val, RND->getType());
+  } else if (const auto *RND = dyn_cast_or_null<ContractResultBindingDecl>(
+                 LVal.Base.dyn_cast<const ValueDecl *>())) {
+    // Allow accessing the result of a function call inside a postcondition.
+    APValue *Val =
+        Frame ? Frame->getTemporary(RND, LVal.Base.getVersion()) : nullptr;
+    if (!Val) {
+      Info.CCEDiag(RND->getLocation(),
+                   diag::note_invalid_subexpr_in_const_expr);
+      return CompleteObject();
     }
+    BaseVal = Val;
+    BaseType = RND->getType()->isRecordType()
+                   ? RND->getType()
+                   : RND->getType().getUnqualifiedType();
+  } else if (const ValueDecl *D = LVal.Base.dyn_cast<const ValueDecl *>()) {
     // Allow reading from a GUID declaration.
     if (auto *GD = dyn_cast<MSGuidDecl>(D)) {
       if (isModification(AK)) {
@@ -5127,6 +5129,27 @@ static CompleteObject findCompleteObject(EvalInfo &Info, const Expr *E,
         Info.Note(VD->getLocation(), diag::note_declared_at);
       }
       return CompleteObject();
+    }
+    // A call's parameter storage is keyed by the statically named callee's
+    // ParmVarDecl, whose top-level cv-qualification can differ from the final
+    // overrider's (or redeclaration's) parameter type (e.g. Base::f(const int)
+    // overridden by Derived::f(int)). Use the active callee frame's parameter
+    // type when available so non-const overrider parameters remain modifiable.
+    if (Frame) {
+      if (const auto *PVD = dyn_cast<ParmVarDecl>(VD)) {
+        unsigned Idx = PVD->getFunctionScopeIndex();
+        for (CallStackFrame *F = Info.CurrentCall; F; F = F->Caller) {
+          if (F->Callee && F->Arguments &&
+              F->Arguments.CallIndex == Frame->Index &&
+              F->Arguments.Version == LVal.getLValueVersion() &&
+              Idx < F->Callee->getNumParams()) {
+            QualType CalleeParamTy = F->Callee->getParamDecl(Idx)->getType();
+            if (!CalleeParamTy->isReferenceType())
+              BaseType = CalleeParamTy;
+            break;
+          }
+        }
+      }
     }
   } else if (DynamicAllocLValue DA = LVal.Base.dyn_cast<DynamicAllocLValue>()) {
     std::optional<DynAlloc *> Alloc = Info.lookupDynamicAlloc(DA);
@@ -6266,10 +6289,10 @@ static bool EvaluateContract(const ContractStmt *S, EvalInfo &Info,
     if (!Result) {
       std::string UserMsg = S->getUserMessage(Ctx);
       if (NonTerminating)
-        Info.FFDiag(E, diag::err_constexpr_contract_failure)
+        Info.FFDiag(E, diag::note_constexpr_contract_failure)
             << !UserMsg.empty() << UserMsg << E->getSourceRange();
       else
-        Info.CCEDiag(E, diag::err_constexpr_contract_failure)
+        Info.CCEDiag(E, diag::note_constexpr_contract_failure)
             << !UserMsg.empty() << UserMsg << E->getSourceRange();
       return false;
     }
@@ -6287,7 +6310,7 @@ static bool EvaluateContract(const ContractStmt *S, EvalInfo &Info,
       return false;
     if (!Result) {
       std::string UserMsg = S->getUserMessage(Ctx);
-      Info.CCEDiag(E, diag::err_constexpr_contract_failure)
+      Info.CCEDiag(E, diag::note_constexpr_contract_failure)
           << !UserMsg.empty() << UserMsg << E->getSourceRange();
       return false;
     }
@@ -6319,6 +6342,8 @@ static bool EvaluateContract(const ContractStmt *S, EvalInfo &Info,
   unsigned Before = Info.ContractViolations.size();
   Expr::EvalStatus Saved = Info.EvalStatus;
   Info.EvalStatus.Diag = &Why;
+  Info.EvalStatus.HasSideEffects = false;
+  Info.EvalStatus.HasUndefinedBehavior = false;
   bool Evaluated = EvaluatePredicate();
   // A predicate that leaks an allocation is not a core constant expression;
   // the allocation is discarded with the predicate's other effects.
@@ -6328,12 +6353,21 @@ static bool EvaluateContract(const ContractStmt *S, EvalInfo &Info,
       Info.CCEDiag(Leaked, diag::note_constexpr_memory_leak) << (Leaks - 1);
     Evaluated = false;
   }
-  bool NonConstant = !Evaluated || !Why.empty();
+  bool NonConstant = !Evaluated || !Why.empty() ||
+                     Info.EvalStatus.HasSideEffects ||
+                     Info.EvalStatus.HasUndefinedBehavior;
+  Info.EvalStatus = Saved;
   if (NonConstant) {
-    Info.EvalStatus = Saved;
-    Info.ContractViolations.truncate(Before);
-  } else {
-    Info.EvalStatus.Diag = Saved.Diag;
+    // Discard non-terminating violations from a non-constant predicate, while
+    // retaining nested terminating violations (e.g. a P4451 enforced check
+    // inside an observe predicate).
+    auto First = Info.ContractViolations.begin() + Before;
+    Info.ContractViolations.erase(
+        std::remove_if(First, Info.ContractViolations.end(),
+                       [](const EvalInfo::RecordedContractViolation &V) {
+                         return !V.Terminating;
+                       }),
+        Info.ContractViolations.end());
   }
   if (!NonConstant && Result)
     return true;
@@ -7869,15 +7903,13 @@ static void TryInstantiateFunctionBeforeCall(const FunctionDecl *FD,
     SProxy->instantiateFunctionDefinition(Loc, const_cast<FunctionDecl *>(FD));
 }
 
-static bool EvaluatePreContracts(EvalInfo &Info, const FunctionDecl *Callee,
-                                 CallStackFrame *Frame) {
+static bool EvaluatePreContracts(EvalInfo &Info, const FunctionDecl *Callee) {
   ContractSpecifierDecl *Contracts = Callee->getContractsInEffect();
   if (!Contracts)
     return true;
   for (auto *S : Contracts->preconditions()) {
-    if (!EvaluateContract(S, Frame->Info, Callee)) {
+    if (!EvaluateContract(S, Info, Callee))
       return false;
-    }
   }
   return true;
 }
@@ -7984,7 +8016,7 @@ static bool HandleFunctionCall(SourceLocation CallLoc,
     assert(ObjectArg);
     // A union's assignment defaulted on a later declaration may have
     // contracts, which are checked around the copy.
-    if (!EvaluatePreContracts(Info, Callee, &Frame))
+    if (!EvaluatePreContracts(Info, Callee))
       return false;
     APValue RHSValue;
     if (!handleTrivialCopy(Info, MD->getParamDecl(0), Args[0], RHSValue,
@@ -8009,7 +8041,7 @@ static bool HandleFunctionCall(SourceLocation CallLoc,
                                         Frame.LambdaThisCaptureField);
   }
 
-  if (!EvaluatePreContracts(Info, Callee, &Frame))
+  if (!EvaluatePreContracts(Info, Callee))
     return false;
 
   StmtResult Ret = {Result, ResultSlot};
@@ -8079,11 +8111,10 @@ static bool HandleConstructorCall(const Expr *E, const LValue &This,
   // The constructor's preconditions are checked before the mem-initializers
   // run; its postconditions are checked after the body (see
   // HandleFunctionCall).
-  if (!EvaluatePreContracts(Info, Definition, &Frame))
+  if (!EvaluatePreContracts(Info, Definition))
     return false;
   auto FinishContracts = [&] {
-    bool OK = EvaluatePostContracts(Info, Definition, RetVal, nullptr);
-    return OK;
+    return EvaluatePostContracts(Info, Definition, RetVal, nullptr);
   };
 
   // If it's a delegating constructor, delegate.
@@ -8290,11 +8321,10 @@ static bool HandleConstructorCall(const Expr *E, const LValue &This,
 
   // The postconditions are checked before LifetimeExtendedScope is
   // destroyed.
-  bool OK = Success &&
-            EvaluateStmt(Ret, Info, Definition->getBody()) != ESR_Failed &&
-            EvaluatePostContracts(Info, Definition, RetVal, nullptr) &&
-            LifetimeExtendedScope.destroy();
-  return OK;
+  return Success &&
+         EvaluateStmt(Ret, Info, Definition->getBody()) != ESR_Failed &&
+         EvaluatePostContracts(Info, Definition, RetVal, nullptr) &&
+         LifetimeExtendedScope.destroy();
 }
 
 static bool HandleDestructionImpl(EvalInfo &Info, SourceRange CallRange,
@@ -8432,11 +8462,10 @@ static bool HandleDestructionImpl(EvalInfo &Info, SourceRange CallRange,
   // The destructor's preconditions are checked before the body; its
   // postconditions are checked once the object is destroyed, as at run time
   // (see HandleFunctionCall).
-  if (!EvaluatePreContracts(Info, Definition, &Frame))
+  if (!EvaluatePreContracts(Info, Definition))
     return false;
   auto FinishContracts = [&] {
-    bool OK = EvaluatePostContracts(Info, Definition, RetVal, nullptr);
-    return OK;
+    return EvaluatePostContracts(Info, Definition, RetVal, nullptr);
   };
 
   if (EvaluateStmt(Ret, Info, Definition->getBody()) == ESR_Failed)
@@ -9918,9 +9947,11 @@ public:
     // overrider is another function; its contracts are checked around the
     // overrider's, as the call-site wrapper does at run time.
     const CXXMethodDecl *Interface = nullptr;
+    LValue InterfaceThis;
     if (This) {
       auto *NamedMember = dyn_cast<CXXMethodDecl>(FD);
       if (NamedMember && NamedMember->isVirtual() && !HasQualifier) {
+        InterfaceThis = *This;
         // Perform virtual dispatch, if necessary.
         FD = HandleVirtualDispatch(Info, E, *This, NamedMember,
                                    CovariantAdjustmentPath);
@@ -9942,6 +9973,18 @@ public:
     // Destructor calls are different enough that they have their own codepath.
     if (auto *DD = dyn_cast<CXXDestructorDecl>(FD)) {
       assert(This && "no 'this' pointer for destructor call");
+      if (Interface) {
+        CallStackFrame InterfaceFrame(Info, E->getSourceRange(), Interface,
+                                      &InterfaceThis, E, Call);
+        if (!EvaluatePreContracts(Info, Interface))
+          return false;
+        if (!HandleDestruction(Info, E, *This,
+                               Info.Ctx.getCanonicalTagType(DD->getParent())))
+          return false;
+        if (!EvaluatePostContracts(Info, Interface, Result, nullptr))
+          return false;
+        return CallScope.destroy();
+      }
       return HandleDestruction(Info, E, *This,
                                Info.Ctx.getCanonicalTagType(DD->getParent())) &&
              CallScope.destroy();
@@ -9963,11 +10006,32 @@ public:
     // binds its parameters to this call's arguments and encloses the
     // overrider's frame.
     std::optional<CallStackFrame> InterfaceFrame;
+    SmallVector<std::pair<APValue *, APValue>, 4> SavedInterfaceParams;
     if (Interface) {
-      InterfaceFrame.emplace(Info, E->getSourceRange(), Interface, This, E,
-                             Call);
-      if (!EvaluatePreContracts(Info, Interface, &*InterfaceFrame))
+      InterfaceFrame.emplace(Info, E->getSourceRange(), Interface,
+                             &InterfaceThis, E, Call);
+      if (!EvaluatePreContracts(Info, Interface))
         return false;
+      // If the interface declares a non-reference parameter `const` (so its
+      // postconditions may read it) while the overrider declares it non-const
+      // and may mutate it, preserve the pre-call value for the interface's
+      // postconditions.
+      if (Call && !Interface->getContractsInEffect()->postconditions().empty()) {
+        if (CallStackFrame *ArgFrame =
+                Info.getCallFrameAndDepth(Call.CallIndex).first) {
+          for (unsigned I = 0, N = Interface->getNumParams();
+               I != N && I < FD->getNumParams(); ++I) {
+            const ParmVarDecl *IFParam = Interface->getParamDecl(I);
+            if (!IFParam->getType()->isReferenceType() &&
+                IFParam->getType().isConstQualified() &&
+                !FD->getParamDecl(I)->getType().isConstQualified()) {
+              if (APValue *ArgVal = ArgFrame->getTemporary(
+                      Call.getOrigParam(IFParam), Call.Version))
+                SavedInterfaceParams.emplace_back(ArgVal, *ArgVal);
+            }
+          }
+        }
+      }
     }
 
     if (!CheckConstexprFunction(Info, Loc, FD, Definition, Body) ||
@@ -9980,9 +10044,15 @@ public:
                                          CovariantAdjustmentPath))
       return false;
 
-    if (Interface &&
-        !EvaluatePostContracts(Info, Interface, Result, ResultSlot))
-      return false;
+    if (Interface) {
+      for (auto &[ArgVal, Saved] : SavedInterfaceParams)
+        std::swap(*ArgVal, Saved);
+      bool PostOK = EvaluatePostContracts(Info, Interface, Result, ResultSlot);
+      for (auto &[ArgVal, Saved] : SavedInterfaceParams)
+        std::swap(*ArgVal, Saved);
+      if (!PostOK)
+        return false;
+    }
 
     return CallScope.destroy();
   }
@@ -22943,10 +23013,42 @@ bool VoidExprEvaluator::VisitCXXDeleteExpr(const CXXDeleteExpr *E) {
     }
   }
 
+  const CXXDestructorDecl *InterfaceDtor = nullptr;
+  if (!E->isArrayForm() && Info.getLangOpts().ContractsP3097) {
+    if (const CXXRecordDecl *StaticRD =
+            Arg->getType()->getPointeeType()->getAsCXXRecordDecl()) {
+      if (const CXXDestructorDecl *StaticDtor = StaticRD->getDestructor();
+          StaticDtor && StaticDtor->isVirtual() &&
+          StaticDtor->hasContractsInEffect()) {
+        const CXXRecordDecl *DynRD = AllocType->getAsCXXRecordDecl();
+        const CXXDestructorDecl *DynDtor =
+            DynRD ? DynRD->getDestructor() : nullptr;
+        if (!DynDtor ||
+            DynDtor->getCanonicalDecl() != StaticDtor->getCanonicalDecl())
+          InterfaceDtor = StaticDtor;
+      }
+    }
+  }
+
+  std::optional<CallStackFrame> InterfaceFrame;
+  if (InterfaceDtor) {
+    InterfaceFrame.emplace(Info, E->getSourceRange(), InterfaceDtor, &Pointer,
+                           E, CallRef());
+    if (!EvaluatePreContracts(Info, InterfaceDtor))
+      return false;
+  }
+
   noteDeallocatedInPredicate(Info, Pointer.Base.get<DynamicAllocLValue>());
   if (!HandleDestruction(Info, E->getExprLoc(), Pointer.getLValueBase(),
                          (*Alloc)->Value, AllocType))
     return false;
+
+  if (InterfaceDtor) {
+    APValue DummyResult;
+    if (!EvaluatePostContracts(Info, InterfaceDtor, DummyResult, nullptr))
+      return false;
+    InterfaceFrame.reset();
+  }
 
   if (!Info.HeapAllocs.erase(Pointer.Base.dyn_cast<DynamicAllocLValue>())) {
     // The element was already erased. This means the destructor call also
@@ -23514,15 +23616,21 @@ static bool doEvaluateConstantExpr(Expr::EvalResult &Result,
     return false;
 
   // If this is a class template argument, it's required to have constant
-  // destruction too.
-  if (Kind == ConstantExprKind::ClassTemplateArgument &&
-      (!EvaluateDestruction(Ctx, Info.getSemaProxy(), Base, Result.Val, T,
-                            E->getBeginLoc(), Result, true,
-                            /*MustBeConstant=*/true) ||
-       Result.HasSideEffects)) {
-    // FIXME: Prefix a note to indicate that the problem is lack of constant
-    // destruction.
-    return false;
+  // destruction too. Evaluate destruction in the same EvalInfo so constructor
+  // and destructor contract violations are reported together (or suppressed
+  // together if destruction fails for a non-contract reason), matching the
+  // bytecode interpreter.
+  if (Kind == ConstantExprKind::ClassTemplateArgument) {
+    APValue DestroyedValue = Result.Val;
+    Info.setEvaluatingDecl(Base, DestroyedValue,
+                           EvalInfo::EvaluatingDeclKind::Dtor);
+    if (!HandleDestruction(Info, E->getBeginLoc(), Base, DestroyedValue, T) ||
+        Result.HasSideEffects || !Info.discardCleanups() ||
+        !CheckMemoryLeaks(Info)) {
+      // FIXME: Prefix a note to indicate that the problem is lack of constant
+      // destruction.
+      return false;
+    }
   }
 
   return Report.finish(true);

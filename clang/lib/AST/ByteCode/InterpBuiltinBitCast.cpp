@@ -581,6 +581,8 @@ bool clang::interp::DoMemcpy(InterpState &S, CodePtr OpPC,
                              Bits Size) {
   assert(SrcPtr.isReadablePointerType());
   assert(DestPtr.isBlockPointer());
+  if (LLVM_UNLIKELY(S.Rollback))
+    S.noteModifiedInPredicate(const_cast<Block *>(DestPtr.block()));
 
   llvm::SmallVector<PrimTypeVariant> Values;
 

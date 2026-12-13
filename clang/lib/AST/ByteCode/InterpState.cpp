@@ -31,6 +31,7 @@ InterpState::InterpState(const EvalSettings &Settings, Program &P,
   CheckingPotentialConstantExpression =
       Settings.CheckingPotentialConstantExpression;
   CheckingForUndefinedBehavior = Settings.CheckingForUndefinedBehavior;
+  EvaluateContracts = EvaluateContracts && Settings.EvaluateContracts;
   EvalMode = Settings.EvalMode;
   ContractViolationSink = Settings.ContractViolations;
   SkippedContractSink = Settings.SkippedContract;
@@ -48,6 +49,7 @@ InterpState::InterpState(const EvalSettings &Settings, Program &P,
   CheckingPotentialConstantExpression =
       Settings.CheckingPotentialConstantExpression;
   CheckingForUndefinedBehavior = Settings.CheckingForUndefinedBehavior;
+  EvaluateContracts = EvaluateContracts && Settings.EvaluateContracts;
   EvalMode = Settings.EvalMode;
   ContractViolationSink = Settings.ContractViolations;
   SkippedContractSink = Settings.SkippedContract;

@@ -15,6 +15,7 @@
 #include "Function.h"
 #include "InterpShared.h"
 #include "PrimType.h"
+#include "EvalSettings.h"
 #include "Program.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/DynamicRecursiveASTVisitor.h"
@@ -224,6 +225,8 @@ public:
       this->Ctx->OpaqueExprs.erase(OVE);
     };
   }
+
+  UnsignedOrNone getIdx() const { return Idx; }
 
   /// Index of the scope in the chain.
   UnsignedOrNone Idx = std::nullopt;
@@ -6606,10 +6609,23 @@ bool Compiler<Emitter>::VisitCallExpr(const CallExpr *E) {
       if (isa_and_nonnull<CXXDestructorDecl>(CompilingFunction) ||
           isa_and_nonnull<CXXConstructorDecl>(CompilingFunction)) {
         const auto *Stripped = stripCheckedDerivedToBaseCasts(InstancePtr);
-        if (isa<CXXThisExpr>(Stripped)) {
-          FuncDecl =
-              cast<CXXMethodDecl>(FuncDecl)->getCorrespondingMethodInClass(
-                  Stripped->getType()->getPointeeType()->castAsCXXRecordDecl());
+        const auto *NamedMD = cast<CXXMethodDecl>(FuncDecl);
+        const CXXMethodDecl *Overrider =
+            isa<CXXThisExpr>(Stripped)
+                ? NamedMD->getCorrespondingMethodInClass(
+                      Stripped->getType()
+                          ->getPointeeType()
+                          ->castAsCXXRecordDecl())
+                : nullptr;
+        // Under P3097, keep the call virtual when calling through a base
+        // interface whose contracts differ from the overrider, so the
+        // interface wrapper runs.
+        bool SkipDevirt =
+            Ctx.getLangOpts().ContractsP3097 && Overrider &&
+            Overrider->getCanonicalDecl() != NamedMD->getCanonicalDecl() &&
+            NamedMD->hasContractsInEffect();
+        if (Overrider && !SkipDevirt) {
+          FuncDecl = Overrider;
           Devirtualized = true;
           if (!this->visit(Stripped))
             return false;
@@ -7083,33 +7099,57 @@ bool Compiler<Emitter>::visitContractStmt(const ContractStmt *S) {
   // The predicate runs like a speculation: ContractPredicate recovers from a
   // predicate that cannot be evaluated, jumping past its EndSpeculation.
   LabelTy PredicateEnd = this->getLabel();
-  if (!this->emitStartSpeculation(S))
-    return false;
-  if (!this->speculateContract(S, NonTerminating, PredicateEnd))
-    return false;
-  if (!this->emitEndSpeculation(S))
-    return false;
-  this->fallthrough(PredicateEnd);
+  {
+    // The predicate's temporaries live in CondScope and are normally destroyed
+    // inside the speculation so their destructors are rolled back too.  If the
+    // predicate fails before destroyLocals(), emitDestroy after PredicateEnd
+    // deallocates any remaining initialized blocks without running user dtors.
+    LocalScope<Emitter> CondScope(this, ScopeKind::FullExpression);
+    if (!this->emitStartSpeculation(S))
+      return false;
+    if (!this->speculateContract(S, NonTerminating, PredicateEnd))
+      return false;
+    if (!this->emitEndSpeculation(S))
+      return false;
+    this->fallthrough(PredicateEnd);
+    if constexpr (std::is_same_v<Emitter, ByteCodeEmitter>) {
+      if (UnsignedOrNone Idx = CondScope.getIdx())
+        if (!this->emitDestroy(*Idx, S))
+          return false;
+    }
+  }
   this->fallthrough(EndLabel);
   return true;
 }
 
 template <class Emitter>
 bool Compiler<Emitter>::visitContractPredicate(const Expr *E) {
-  // The predicate's temporaries are destroyed at its end, inside the
-  // speculation, so that their destructors are undone too.
-  LocalScope<Emitter> CondScope(this, ScopeKind::FullExpression);
   if (!this->visitBool(E))
     return false;
-  return CondScope.destroyLocals();
+  return this->VarScope->destroyLocals();
 }
 
-/// Whether \p S is or contains a use of `this`, implicit or explicit.
+/// Whether \p S is or contains an evaluated use of `this`, implicit or
+/// explicit.
 static bool containsThis(const Stmt *S) {
   if (!S)
     return false;
   if (isa<CXXThisExpr>(S))
     return true;
+  if (isa<SizeOfPackExpr, UnaryExprOrTypeTraitExpr, TypeTraitExpr,
+          CXXNoexceptExpr, RequiresExpr>(S))
+    return false;
+  if (const auto *TE = dyn_cast<CXXTypeidExpr>(S))
+    return TE->isPotentiallyEvaluated() && containsThis(TE->getExprOperand());
+  if (const auto *LE = dyn_cast<LambdaExpr>(S)) {
+    for (const LambdaCapture &Cap : LE->captures())
+      if (Cap.capturesThis())
+        return true;
+    for (const Expr *Init : LE->capture_inits())
+      if (containsThis(Init))
+        return true;
+    return false;
+  }
   return llvm::any_of(S->children(), containsThis);
 }
 
@@ -7165,7 +7205,7 @@ bool Compiler<Emitter>::visitPostconditions(const FunctionDecl *F) {
   if (RND && ReturnType) {
     // Not a const object: the result name has no storage of its own, and a
     // predicate may modify it through const_cast as the tree evaluator lets
-    // it, the modification being undone (E8).  Sema makes the name const.
+    // it, with the modification rolled back.  Sema makes the name const.
     ResultOffset = this->allocateLocalPrimitive(RND, *ReturnType,
                                                 /*IsConst=*/false);
     Scope::Local Local = Locals.find(RND)->second;
@@ -7183,10 +7223,9 @@ bool Compiler<Emitter>::visitPostconditions(const FunctionDecl *F) {
   return true;
 }
 
-/// Opens \p F's contracts in a function-level scope, which holds the
-/// postcondition captures and the result name: maps the parameters the
-/// predicates name, checks the preconditions, and sets PostconditionLabel if
-/// there are postconditions, for every return to jump to.
+/// Opens \p F's contracts in a function-level scope holding the result name:
+/// maps the parameters the predicates name, checks the preconditions, and sets
+/// PostconditionLabel if there are postconditions, for every return to jump to.
 template <class Emitter>
 bool Compiler<Emitter>::startFunctionContracts(
     const FunctionDecl *F, std::optional<LocalScope<Emitter>> &ContractsScope) {
@@ -8143,12 +8182,6 @@ bool Compiler<Emitter>::compileDestructor(const CXXDestructorDecl *Dtor) {
   std::optional<LocalScope<Emitter>> ContractsScope;
   if (!startFunctionContracts(Dtor, ContractsScope))
     return false;
-  OptLabelTy PostLabel = PostconditionLabel;
-  OptLabelTy BodyEnd = std::nullopt;
-  if (PostLabel) {
-    BodyEnd = this->getLabel();
-    PostconditionLabel = BodyEnd;
-  }
 
   if (!Dtor->isTrivial() && Dtor->getBody()) {
     // If we return somewhere in the destructor body, we still need to destroy
@@ -8161,10 +8194,6 @@ bool Compiler<Emitter>::compileDestructor(const CXXDestructorDecl *Dtor) {
     }
     this->fallthrough(EpilogLabel);
     this->emitLabel(EpilogLabel);
-  }
-  if (BodyEnd) {
-    this->fallthrough(*BodyEnd);
-    PostconditionLabel = PostLabel;
   }
 
   if (!this->emitThis(Dtor))
@@ -9056,16 +9085,34 @@ bool Compiler<Emitter>::visitDeclRef(const ValueDecl *D, const Expr *E) {
       typeShouldBeVisited(DeclType)) {
     if (const Expr *Init = VD->getAnyInitializer();
         Init && !Init->isValueDependent()) {
-      // Whether or not the evaluation is successul doesn't really matter
+      // If the initializer was already evaluated (for example in a PCH/module
+      // under a different contract semantic), materialize or record failure
+      // without re-evaluating contracts under the importer's semantic.
+      if (const VarDecl *Def = VD->getInitializingDeclaration();
+          Def && Def->getEvaluatedStmt() &&
+          Def->getEvaluatedStmt()->WasEvaluated) {
+        if (Def->getEvaluatedValue()) {
+          Expr::EvalResult Result;
+          EvalSettings Settings(EvaluationMode::ConstantExpression, Result,
+                                /*SProxy=*/nullptr);
+          Settings.InConstantContext = true;
+          Settings.EvaluateContracts = false;
+          (void)Ctx.evaluateAsInitializer(Settings, VD, Init, Result.Val);
+          return this->visitDeclRef(D, E);
+        }
+        if (UnsignedOrNone GlobalIndex =
+                P.createGlobal(VD, Init, /*IsConstexprUnknown=*/false,
+                               /*CanBeExtern=*/false)) {
+          P.getGlobal(*GlobalIndex)
+              ->getBlockDesc<GlobalInlineDescriptor>()
+              .InitState = GlobalInitState::InitializerFailed;
+          return this->visitDeclRef(D, E);
+        }
+      }
+      // Whether or not the evaluation is successful doesn't really matter
       // here -- we will create a global variable in any case, and that
       // will have the state of initializer evaluation attached.
       Expr::EvalResult Result;
-      // An initializer evaluated before, here or where the variable was read
-      // from an AST file, had its observed contract violations reported then.
-      if (const VarDecl *Def = VD->getInitializingDeclaration();
-          Def && Def->getEvaluatedStmt())
-        Result.ContractViolationsReported =
-            Def->getEvaluatedStmt()->WasEvaluated;
       (void)Init->EvaluateAsInitializer(Ctx.getASTContext(), VD, Result, true);
       return this->visitDeclRef(D, E);
     }
@@ -9078,9 +9125,89 @@ bool Compiler<Emitter>::visitDeclRef(const ValueDecl *D, const Expr *E) {
   // evaluate the initializer.
   if (VD->isLocalVarDecl() && typeShouldBeVisited(DeclType) && VD->getInit() &&
       !VD->getInit()->isValueDependent()) {
-    if (VD->evaluateValue()) {
+    if (const APValue *Val = VD->evaluateValue()) {
       bool IsConstexprUnknown = !DeclType.isConstant(Ctx.getASTContext()) &&
                                 !DeclType->isReferenceType();
+      // In ByteCodeEmitter (e.g. a lambda or nested function referencing an
+      // enclosing constexpr local), materialize the cached APValue directly
+      // when possible instead of re-emitting the initializer's bytecode (which
+      // would re-execute any contracts inside the initializer on each call).
+      if constexpr (!std::is_same_v<Emitter, EvalEmitter>) {
+        auto canMaterialize = [](auto &Self, const APValue &V) -> bool {
+          switch (V.getKind()) {
+          case APValue::Int:
+          case APValue::Float:
+          case APValue::ComplexInt:
+          case APValue::ComplexFloat:
+          case APValue::MemberPointer:
+            return true;
+          case APValue::LValue:
+            return V.isNullPointer();
+          case APValue::Vector:
+            for (unsigned I = 0, N = V.getVectorLength(); I != N; ++I)
+              if (!V.getVectorElt(I).isIndeterminate() &&
+                  !Self(Self, V.getVectorElt(I)))
+                return false;
+            return true;
+          case APValue::Array:
+            if (V.hasArrayFiller() && !V.getArrayFiller().isIndeterminate() &&
+                !Self(Self, V.getArrayFiller()))
+              return false;
+            for (unsigned I = 0, N = V.getArrayInitializedElts(); I != N; ++I)
+              if (!V.getArrayInitializedElt(I).isIndeterminate() &&
+                  !Self(Self, V.getArrayInitializedElt(I)))
+                return false;
+            return true;
+          case APValue::Struct:
+            for (unsigned I = 0, N = V.getStructNumBases(); I != N; ++I)
+              if (!V.getStructBase(I).isIndeterminate() &&
+                  !Self(Self, V.getStructBase(I)))
+                return false;
+            for (unsigned I = 0, N = V.getStructNumFields(); I != N; ++I)
+              if (!V.getStructField(I).isIndeterminate() &&
+                  !Self(Self, V.getStructField(I)))
+                return false;
+            for (unsigned I = 0, N = V.getStructNumVirtualBases(); I != N; ++I)
+              if (!V.getStructVirtualBase(I).isIndeterminate() &&
+                  !Self(Self, V.getStructVirtualBase(I)))
+                return false;
+            return true;
+          case APValue::Union:
+            return !V.getUnionField() || V.getUnionValue().isIndeterminate() ||
+                   Self(Self, V.getUnionValue());
+          default:
+            return false;
+          }
+        };
+        if (!IsConstexprUnknown && !IsReference &&
+            canMaterialize(canMaterialize, *Val)) {
+          {
+            llvm::SaveAndRestore SaveDiscard(DiscardResult, false);
+            if (OptPrimType T = classify(DeclType)) {
+              unsigned Offset = this->allocateLocalPrimitive(
+                  VD, *T, DeclType.isConstQualified(),
+                  DeclType.isVolatileQualified(), ScopeKind::Block);
+              if (!this->visitAPValue(*Val, *T, E))
+                return false;
+              if (!this->emitSetLocal(*T, Offset, VD))
+                return false;
+            } else {
+              std::optional<Scope::Local> Local =
+                  this->allocateLocalUnscoped(VD, DeclType);
+              if (!Local)
+                return false;
+              RegisterLocalScope<Emitter> RLS(this, *Local, ScopeKind::Block);
+              if (!this->emitGetPtrLocal(Local->Offset, VD))
+                return false;
+              if (!this->visitAPValueInitializer(*Val, E, DeclType))
+                return false;
+              if (!this->emitFinishInitPop(VD))
+                return false;
+            }
+          }
+          return this->visitDeclRef(D, E);
+        }
+      }
       // Revisit the variable declaration, but make sure it's associated with a
       // different evaluation, so e.g. mutable reads don't work on it.
       EvalIDScope _(Ctx);

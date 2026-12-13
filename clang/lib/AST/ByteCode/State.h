@@ -232,7 +232,6 @@ public:
   /// is set; this is used when evaluating ICEs in C.
   bool CheckingForUndefinedBehavior = false;
 
-  // TODO: Use EvalMode instead of EvaluateContracts?
   EvaluationMode EvalMode;
   ASTContext &Ctx;
   SemaProxy *SProxy;

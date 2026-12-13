@@ -535,8 +535,8 @@ protected:
   /// here, with a primitive return value still on the stack, and they are
   /// checked before the function returns.
   OptLabelTy PostconditionLabel = std::nullopt;
-  /// The scope holding the postcondition captures, which a return must not
-  /// destroy before the postconditions have read them.
+  /// The function-level scope holding contract temporaries and the result
+  /// name, which a return must not destroy before postconditions have run.
   VariableScope<Emitter> *ContractScope = nullptr;
 
   bool visitPreconditions(const FunctionDecl *F);

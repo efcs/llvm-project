@@ -13372,12 +13372,6 @@ def err_contract_result_name_void_return : Error<
 def err_contract_result_name_not_allowed : Error<
   "result name %0 not allowed outside of a postcondition">;
 
-def err_constexpr_contract_failure : Error<
-  "contract failed during execution of constexpr function%select{|: %1}0">;
-def warn_constexpr_contract_failure : Warning<
-    "contract failed during execution of constexpr function%select{|: %1}0">,
-    InGroup<ContractViolation>;
-
 def err_contract_constant_initialization_failed : Error<
     "initialization of constant-initialized variable failed">;
 def note_initialization_changed_contract_semantic : Note<

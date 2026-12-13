@@ -1839,6 +1839,11 @@ inline bool InitGlobalTempComp(InterpState &S,
   return true;
 }
 
+inline void noteModifiedBlock(InterpState &S, const Pointer &Ptr) {
+  if (LLVM_UNLIKELY(S.Rollback) && Ptr.isBlockPointer())
+    S.noteModifiedInPredicate(const_cast<Block *>(Ptr.block()));
+}
+
 template <PrimType Name, class T = typename PrimConv<Name>::T>
 bool InitThisField(InterpState &S, CodePtr OpPC, uint32_t I) {
   if (S.checkingPotentialConstantExpression() && S.Current->isBottomFrame())
@@ -1849,6 +1854,7 @@ bool InitThisField(InterpState &S, CodePtr OpPC, uint32_t I) {
   if (!This.isDereferencable())
     return false;
 
+  noteModifiedBlock(S, This);
   const Pointer &Field = This.atField(I);
   Field.deref<T>() = S.Stk.pop<T>();
   Field.initialize();
@@ -1865,6 +1871,7 @@ bool InitThisFieldActivate(InterpState &S, CodePtr OpPC, uint32_t I) {
   if (!This.isDereferencable())
     return false;
 
+  noteModifiedBlock(S, This);
   const Pointer &Field = This.atField(I);
   Field.deref<T>() = S.Stk.pop<T>();
   Field.activate();
@@ -1883,6 +1890,7 @@ bool InitThisBitField(InterpState &S, CodePtr OpPC, uint32_t FieldOffset,
   if (!This.isDereferencable())
     return false;
 
+  noteModifiedBlock(S, This);
   const Pointer &Field = This.atField(FieldOffset);
   const auto &Value = S.Stk.pop<T>();
 
@@ -1907,6 +1915,7 @@ bool InitThisBitFieldActivate(InterpState &S, CodePtr OpPC,
   if (!This.isDereferencable())
     return false;
 
+  noteModifiedBlock(S, This);
   const Pointer &Field = This.atField(FieldOffset);
   const auto &Value = S.Stk.pop<T>();
 
@@ -1936,6 +1945,7 @@ bool InitField(InterpState &S, CodePtr OpPC, uint32_t I) {
   if (!CheckArray(S, OpPC, Ptr))
     return false;
 
+  noteModifiedBlock(S, Ptr);
   const Pointer &Field = Ptr.atField(I);
   Field.deref<T>() = Value;
   Field.initialize();
@@ -1953,6 +1963,7 @@ bool InitFieldActivate(InterpState &S, CodePtr OpPC, uint32_t I) {
   if (!CheckArray(S, OpPC, Ptr))
     return false;
 
+  noteModifiedBlock(S, Ptr);
   const Pointer &Field = Ptr.atField(I);
   Field.deref<T>() = Value;
   Field.activate();
@@ -1977,6 +1988,7 @@ bool InitBitField(InterpState &S, CodePtr OpPC, uint32_t FieldOffset,
   if (!CheckArray(S, OpPC, Ptr))
     return false;
 
+  noteModifiedBlock(S, Ptr);
   const Pointer &Field = Ptr.atField(FieldOffset);
 
   unsigned BitWidth = std::min(FieldBitWidth, Value.bitWidth());
@@ -2014,6 +2026,7 @@ bool InitBitFieldActivate(InterpState &S, CodePtr OpPC, uint32_t FieldOffset,
   if (!CheckArray(S, OpPC, Ptr))
     return false;
 
+  noteModifiedBlock(S, Ptr);
   const Pointer &Field = Ptr.atField(FieldOffset);
 
   unsigned BitWidth = std::min(FieldBitWidth, Value.bitWidth());
@@ -2125,18 +2138,21 @@ inline bool GetPtrThisBase(InterpState &S, CodePtr OpPC, uint32_t Off) {
 
 inline bool FinishInitPop(InterpState &S) {
   const Pointer &Ptr = S.Stk.pop<Pointer>();
+  noteModifiedBlock(S, Ptr);
   Ptr.initialize();
   return true;
 }
 
 inline bool FinishInit(InterpState &S) {
   const Pointer &Ptr = S.Stk.peek<Pointer>();
+  noteModifiedBlock(S, Ptr);
   Ptr.initialize();
   return true;
 }
 
 inline bool FinishInitActivate(InterpState &S) {
   const Pointer &Ptr = S.Stk.peek<Pointer>();
+  noteModifiedBlock(S, Ptr);
   Ptr.initialize();
   Ptr.activate();
   return true;
@@ -2144,6 +2160,7 @@ inline bool FinishInitActivate(InterpState &S) {
 
 inline bool FinishInitActivatePop(InterpState &S) {
   const Pointer &Ptr = S.Stk.pop<Pointer>();
+  noteModifiedBlock(S, Ptr);
   Ptr.initialize();
   Ptr.activate();
   return true;
@@ -2292,6 +2309,7 @@ bool StorePop(InterpState &S, CodePtr OpPC) {
 
 static inline bool Activate(InterpState &S) {
   const Pointer &Ptr = S.Stk.peek<Pointer>();
+  noteModifiedBlock(S, Ptr);
   Ptr.activate();
   return true;
 }
@@ -2303,6 +2321,7 @@ static inline bool ActivateThisField(InterpState &S, uint32_t I) {
     return false;
 
   const Pointer &Ptr = S.Current->getThis();
+  noteModifiedBlock(S, Ptr);
   Ptr.atField(I).activate();
   return true;
 }
@@ -2434,6 +2453,7 @@ bool InitElem(InterpState &S, CodePtr OpPC, uint32_t Idx) {
   // In the unlikely event that we're initializing the first item of
   // a non-array, skip the atIndex().
   if (Idx == 0 && !Desc->isArray()) {
+    noteModifiedBlock(S, Ptr);
     Ptr.initialize();
     new (&Ptr.deref<T>()) T(Value);
     return true;
@@ -2450,6 +2470,7 @@ bool InitElem(InterpState &S, CodePtr OpPC, uint32_t Idx) {
     }
     return false;
   }
+  noteModifiedBlock(S, Ptr);
   Ptr.initializeElement(Idx);
   new (&Ptr.elem<T>(Idx)) T(Value);
   return true;
@@ -2471,6 +2492,7 @@ bool InitElemPop(InterpState &S, CodePtr OpPC, uint32_t Idx) {
   // In the unlikely event that we're initializing the first item of
   // a non-array, skip the atIndex().
   if (Idx == 0 && !Desc->isArray()) {
+    noteModifiedBlock(S, Ptr);
     Ptr.initialize();
     new (&Ptr.deref<T>()) T(Value);
     return true;
@@ -2487,6 +2509,7 @@ bool InitElemPop(InterpState &S, CodePtr OpPC, uint32_t Idx) {
     }
     return false;
   }
+  noteModifiedBlock(S, Ptr);
   Ptr.initializeElement(Idx);
   new (&Ptr.elem<T>(Idx)) T(Value);
   return true;

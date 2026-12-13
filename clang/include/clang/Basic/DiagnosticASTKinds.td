@@ -1139,4 +1139,13 @@ def warn_unpacked_field
 def warn_unaligned_access : Warning<
   "field %1 within %0 is less aligned than %2 and is usually due to %0 being "
   "packed, which can lead to unaligned accesses">, InGroup<UnalignedAccess>, DefaultIgnore;
+
+// Contracts in constant evaluation
+def err_constexpr_contract_failure : Error<
+  "contract failed during execution of constexpr function%select{|: %1}0">;
+def warn_constexpr_contract_failure : Warning<
+  "contract failed during execution of constexpr function%select{|: %1}0">,
+  InGroup<ContractViolation>;
+def note_constexpr_contract_failure : Note<
+  "contract failed during execution of constexpr function%select{|: %1}0">;
 }

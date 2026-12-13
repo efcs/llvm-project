@@ -24,6 +24,7 @@ struct EvalSettings {
   bool InConstantContext = false;
   bool CheckingPotentialConstantExpression = false;
   bool CheckingForUndefinedBehavior = false;
+  bool EvaluateContracts = true;
   /// Where the evaluation hands back the contract violations it recorded and
   /// whether it skipped a contract assertion (State::ContractViolations,
   /// State::SkippedContract), for the caller to report; null to discard them.

@@ -199,9 +199,15 @@ void Context::noteInitializerFailed(const VarDecl *VD) {
 void Context::forgetInitializer(const VarDecl *VD) {
   if (!shouldBeGloballyIndexed(VD))
     return;
-  if (UnsignedOrNone GlobalIndex = P->getGlobal(VD))
-    P->getGlobal(*GlobalIndex)->getBlockDesc<GlobalInlineDescriptor>().InitState =
-        GlobalInitState::InitializerFailed;
+  if (UnsignedOrNone GlobalIndex = P->getGlobal(VD)) {
+    Block *GlobalBlock = P->getGlobal(*GlobalIndex);
+    if (GlobalBlock->isInitialized())
+      GlobalBlock->invokeDtor();
+    GlobalBlock->invokeCtor();
+    auto *GD = new (&GlobalBlock->getBlockDesc<GlobalInlineDescriptor>())
+        GlobalInlineDescriptor();
+    GD->InitState = GlobalInitState::InitializerFailed;
+  }
 }
 
 bool Context::evaluateDestruction(const EvalSettings &Settings,

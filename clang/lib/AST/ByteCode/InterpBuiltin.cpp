@@ -161,6 +161,8 @@ static void pushInteger(InterpState &S, T Val, QualType QT) {
 
 static void assignIntegral(InterpState &S, const Pointer &Dest, PrimType ValueT,
                            const APSInt &Value) {
+  if (LLVM_UNLIKELY(S.Rollback) && Dest.isBlockPointer())
+    S.noteModifiedInPredicate(const_cast<Block *>(Dest.block()));
 
   if (ValueT == PT_IntAPS) {
     Dest.deref<IntegralAP<true>>() =
@@ -7260,6 +7262,8 @@ bool DoMemcpy(InterpState &S, CodePtr OpPC, const Pointer &Src, Pointer &Dest,
     return false;
   if (!Dest.isBlockPointer() || Dest.getFieldDesc()->isPrimitive())
     return false;
+  if (LLVM_UNLIKELY(S.Rollback))
+    S.noteModifiedInPredicate(const_cast<Block *>(Dest.block()));
 
   return copyComposite(S, OpPC, Src.view(), Dest.view(), Activate, Diagnose);
 }

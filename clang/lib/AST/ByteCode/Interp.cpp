@@ -1531,6 +1531,7 @@ bool Free(InterpState &S, CodePtr OpPC, bool DeleteIsArrayForm,
 
   const Expr *Source = nullptr;
   const Block *BlockToDelete = nullptr;
+  const CXXDestructorDecl *InterfaceDtor = nullptr;
   {
     // Extra scope for this so the block doesn't have this pointer
     // pointing to it when we destroy it.
@@ -1545,6 +1546,7 @@ bool Free(InterpState &S, CodePtr OpPC, bool DeleteIsArrayForm,
 
     // Remove base casts.
     QualType InitialType = Ptr.getType();
+    Pointer InterfacePtr = Ptr;
     Ptr = Ptr.expand().stripBaseCasts();
 
     Source = Ptr.getRootExpr();
@@ -1605,18 +1607,50 @@ bool Free(InterpState &S, CodePtr OpPC, bool DeleteIsArrayForm,
         return false;
       }
     }
+
+    // P3097: deleting through a base pointer whose virtual destructor has
+    // contracts checks the interface destructor's contracts around the dynamic
+    // type's destructor.
+    if (!DeleteIsArrayForm && S.getLangOpts().ContractsP3097) {
+      if (const CXXRecordDecl *StaticRD = InitialType->getAsCXXRecordDecl()) {
+        if (const CXXDestructorDecl *StaticDtor = StaticRD->getDestructor();
+            StaticDtor && StaticDtor->isVirtual() &&
+            StaticDtor->hasContractsInEffect()) {
+          const CXXRecordDecl *DynRD = Ptr.getType()->getAsCXXRecordDecl();
+          const CXXDestructorDecl *DynDtor =
+              DynRD ? DynRD->getDestructor() : nullptr;
+          if (!DynDtor ||
+              DynDtor->getCanonicalDecl() != StaticDtor->getCanonicalDecl())
+            InterfaceDtor = StaticDtor;
+        }
+      }
+    }
+
+    if (InterfaceDtor) {
+      if (S.Rollback)
+        S.noteModifiedInPredicate(const_cast<Block *>(BlockToDelete));
+      const Function *DtorFunc =
+          S.getContext().getOrCreateFunction(InterfaceDtor);
+      if (!DtorFunc)
+        return false;
+      S.Stk.push<Pointer>(InterfacePtr);
+      if (!CallVirt(S, OpPC, DtorFunc, /*VarArgSize=*/0))
+        return false;
+    }
   }
   assert(Source);
   assert(BlockToDelete);
 
-  // A contract predicate's deallocation is undone after it
-  // (PredicateRollback).
-  if (S.Rollback)
-    S.noteModifiedInPredicate(const_cast<Block *>(BlockToDelete));
+  if (!InterfaceDtor) {
+    // A contract predicate's deallocation is undone after it
+    // (PredicateRollback).
+    if (S.Rollback)
+      S.noteModifiedInPredicate(const_cast<Block *>(BlockToDelete));
 
-  // Invoke destructors before deallocating the memory.
-  if (!RunDestructors(S, OpPC, BlockToDelete))
-    return false;
+    // Invoke destructors before deallocating the memory.
+    if (!RunDestructors(S, OpPC, BlockToDelete))
+      return false;
+  }
 
   if (!Allocator.deallocate(Source, BlockToDelete)) {
     // Nothing has been deallocated, this must be a double-delete.
@@ -2570,7 +2604,7 @@ bool CallVirt(InterpState &S, CodePtr OpPC, const Function *Func,
   // the contracts of the function it names too, around the overrider's: it
   // calls that function's interface wrapper, whose own virtual call of it,
   // its source being the function itself, is the one that dispatches.
-  if (S.getLangOpts().ContractsP3097 && VarArgSize == 0 &&
+  if (S.getLangOpts().ContractsP3097 &&
       Overrider->getCanonicalDecl() != InitialFunction->getCanonicalDecl() &&
       InitialFunction->hasContractsInEffect()) {
     const Function *Current = S.Current->getFunction();
@@ -2585,8 +2619,8 @@ bool CallVirt(InterpState &S, CodePtr OpPC, const Function *Func,
     // constant expression (prior to C++20). We can still constant-fold such a
     // call.
     if (!S.getLangOpts().CPlusPlus20 && Overrider->isVirtual()) {
-      const Expr *E = S.Current->getExpr(OpPC);
-      S.CCEDiag(E, diag::note_constexpr_virtual_call) << E->getSourceRange();
+      const SourceInfo &Loc = S.Current->getSource(OpPC);
+      S.CCEDiag(Loc, diag::note_constexpr_virtual_call) << Loc.getRange();
     }
 
     Func = S.getContext().getOrCreateFunction(Overrider);
@@ -2768,6 +2802,7 @@ bool StartThisLifetime(InterpState &S) {
   const auto &Ptr = S.Current->getThis();
   if (!Ptr.isBlockPointer())
     return false;
+  noteModifiedBlock(S, Ptr);
   startLifetimeRecurse(Ptr.view());
   return true;
 }
@@ -2779,6 +2814,7 @@ bool StartThisLifetime1(InterpState &S) {
   const auto &Ptr = S.Current->getThis();
   if (!Ptr.isBlockPointer())
     return false;
+  noteModifiedBlock(S, Ptr);
   Ptr.startLifetime();
   return true;
 }
@@ -2812,6 +2848,7 @@ bool EndLifetime(InterpState &S, CodePtr OpPC) {
   if (!CheckDummy(S, OpPC, Ptr, AK_Destroy))
     return false;
 
+  noteModifiedBlock(S, Ptr);
   setLifeStateRecurse(Ptr.view().narrow(), Lifetime::Ended);
   return true;
 }
@@ -2821,6 +2858,7 @@ bool PseudoDtor(InterpState &S, CodePtr OpPC) {
   const auto &Ptr = S.Stk.pop<Pointer>();
   if (!checkDestructor(S, OpPC, Ptr))
     return false;
+  noteModifiedBlock(S, Ptr);
   setLifeStateRecurse(Ptr.view().narrow(), Lifetime::Ended);
   return true;
 }
@@ -2830,6 +2868,7 @@ bool MarkDestroyed(InterpState &S, CodePtr OpPC) {
   if (!CheckDummy(S, OpPC, Ptr, AK_Destroy))
     return false;
 
+  noteModifiedBlock(S, Ptr);
   setLifeStateRecurse(Ptr.view().narrow(), Lifetime::Destroyed);
   return true;
 }
@@ -2888,6 +2927,7 @@ bool DefaultInit(InterpState &S, CodePtr OpPC, const CXXConstructorDecl *Ctor) {
     }
   }
 
+  noteModifiedBlock(S, Ptr);
   Ptr.startLifetime();
   Ptr.initialize();
 
@@ -2909,6 +2949,7 @@ bool CheckNewTypeMismatch(InterpState &S, CodePtr OpPC, const Expr *E,
     return R && R->isUnion();
   };
 
+  noteModifiedBlock(S, Ptr);
   if (Ptr.inUnion() && directBaseIsUnion(Ptr))
     Ptr.activate();
 
@@ -4067,16 +4108,20 @@ bool evaluateContractPredicate(InterpState &S, const ContractStmt *CS,
   PredicateRollback Rollback(S);
 
   if (!S.inConstantContext() || S.checkingPotentialConstantExpression()) {
-    if (!Run(Result) || Rollback.discardNewAllocations())
+    if (!Run(Result)) {
+      Skip();
+      return false;
+    }
+    if (Rollback.discardNewAllocations())
       return false;
     if (Result)
       return true;
     std::string UserMsg = CS->getUserMessage(S.getASTContext());
     if (NonTerminating)
-      S.FFDiag(E, diag::err_constexpr_contract_failure)
+      S.FFDiag(E, diag::note_constexpr_contract_failure)
           << !UserMsg.empty() << UserMsg << E->getSourceRange();
     else
-      S.CCEDiag(E, diag::err_constexpr_contract_failure)
+      S.CCEDiag(E, diag::note_constexpr_contract_failure)
           << !UserMsg.empty() << UserMsg << E->getSourceRange();
     return false;
   }
@@ -4084,11 +4129,13 @@ bool evaluateContractPredicate(InterpState &S, const ContractStmt *CS,
   // A manifestly constant-evaluated context, or a fold asked to run in a
   // constant context: record the contract violation and continue.  The
   // predicate's diagnostics are collected here, and the evaluation status
-  // restored if it fails, together with any contract violations it met.
+  // restored after predicate evaluation.
   SmallVector<PartialDiagnosticAt, 8> Why;
   size_t ViolationsBefore = S.ContractViolations.size();
   Expr::EvalStatus Saved = S.getEvalStatus();
   S.getEvalStatus().Diag = &Why;
+  S.getEvalStatus().HasSideEffects = false;
+  S.getEvalStatus().HasUndefinedBehavior = false;
   bool Evaluated = Run(Result);
   if (!Evaluated)
     Skip();
@@ -4098,12 +4145,21 @@ bool evaluateContractPredicate(InterpState &S, const ContractStmt *CS,
       S.CCEDiag(Leaked, diag::note_constexpr_memory_leak) << (Leaks - 1);
     Evaluated = false;
   }
-  bool NonConstant = !Evaluated || !Why.empty();
+  bool NonConstant = !Evaluated || !Why.empty() ||
+                     S.getEvalStatus().HasSideEffects ||
+                     S.getEvalStatus().HasUndefinedBehavior;
+  S.getEvalStatus() = Saved;
   if (NonConstant) {
-    S.getEvalStatus() = Saved;
-    S.ContractViolations.truncate(ViolationsBefore);
-  } else {
-    S.getEvalStatus().Diag = Saved.Diag;
+    // Discard non-terminating violations from a non-constant predicate, while
+    // retaining nested terminating violations (e.g. a P4451 enforced check
+    // inside an observe predicate).
+    auto First = S.ContractViolations.begin() + ViolationsBefore;
+    S.ContractViolations.erase(
+        std::remove_if(First, S.ContractViolations.end(),
+                       [](const State::RecordedContractViolation &V) {
+                         return !V.Terminating;
+                       }),
+        S.ContractViolations.end());
   }
   if (NonConstant || !Result)
     recordContractViolation(S, CS, NonTerminating,
