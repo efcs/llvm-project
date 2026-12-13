@@ -32,7 +32,8 @@ int &r(int &x) pre(ok(x)) post(res : ok(res)) { return x; }
 auto a(int x) post(res : ok(res)) { return x; }
 // CHECK-LABEL: define noundef i32 @_Z1ai(
 // CHECK: call noundef i1 @_Z2oki(
-// CHECK: ret i32 %contract.post.retval
+// CHECK: load i32, ptr %retval
+// CHECK: ret i32 %
 
 struct S {
   int m;

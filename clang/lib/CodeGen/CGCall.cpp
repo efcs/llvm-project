@@ -4477,6 +4477,17 @@ void CodeGenFunction::EmitFunctionEpilog(
   QualType RetTy = FI.getReturnType();
   const ABIArgInfo &RetAI = FI.getReturnInfo();
 
+  // Evaluate function postconditions before ABI coercion, Indirect copy-out,
+  // ARC autorelease, or CMSE padding clearing.  At this point ReturnValue
+  // always holds the exact uncoerced returned object, avoiding coerced-store
+  // buffer overflows on small structs and ensuring every ABI kind returns any
+  // postcondition-visible state consistently.
+  if (!PostContractsHandledByPrologueCleanup) {
+    EmitPostContractsWithRetvalCleanup(nullptr);
+    if (!HaveInsertPoint())
+      return;
+  }
+
   switch (RetAI.getKind()) {
   case ABIArgInfo::InAlloca:
     // Aggregates get evaluated directly into the destination.  Sometimes we
@@ -4645,30 +4656,9 @@ void CodeGenFunction::EmitFunctionEpilog(
       if (ITy != nullptr && isa<RecordType>(RetTy.getCanonicalType()))
         RV = EmitCMSEClearRecord(RV, ITy, RetTy);
     }
-    if (!PostContractsHandledByPrologueCleanup) {
-      RV = EmitPostContractsWithRetvalCleanup(RV);
-
-      // A Direct/Extend result that is COERCED is not a plain load of the
-      // return slot -- a small class comes back as { i64, i64 } or i32 -- so
-      // EmitPostContracts could not re-read it and left RV alone.  The slot
-      // is still where the result binding lives and where a predicate's
-      // writes landed, so redo the coercion here, exactly as it was done
-      // above.  Without this a mutation through a class-typed result binding
-      // is silently dropped.
-      if (ContractResultBoundToReturnSlot && HaveInsertPoint() &&
-          (RetAI.getKind() == ABIArgInfo::Extend ||
-           RetAI.getKind() == ABIArgInfo::Direct) &&
-          !(RetAI.getCoerceToType() == ConvertType(RetTy) &&
-            RetAI.getDirectOffset() == 0)) {
-        Address V = emitAddressAtOffset(*this, ReturnValue, RetAI);
-        RV = CreateCoercedLoad(V, RetTy, RetAI.getCoerceToType(), *this);
-      }
-    }
     EmitReturnValueCheck(RV);
     Ret = Builder.CreateRet(RV);
   } else {
-    if (!PostContractsHandledByPrologueCleanup)
-      EmitPostContractsWithRetvalCleanup(nullptr);
     Ret = Builder.CreateRetVoid();
   }
 
@@ -4699,37 +4689,40 @@ llvm::Value *CodeGenFunction::EmitPostContracts(llvm::Value *RV) {
   if (!CSD || structorVariantDelegates())
     return RV;
 
-  std::optional<OpaqueValueExpr> OVEStore;
-  std::optional<OpaqueValueMapping> OVEBind;
-  // Whether the binding was made against the return slot, which is what makes
-  // re-reading that slot afterwards meaningful.
-  bool BoundToReturnSlot = false;
-  if (auto CRD = CSD->getCanonicalResultName(); CRD && RV) {
+  bool HasPost = false;
+  for ([[maybe_unused]] auto *CA : FD->postconditions()) {
+    HasPost = true;
+    break;
+  }
+  if (!HasPost)
+    return RV;
+
+  // For scalar return types whose in-memory representation differs from their
+  // IR representation (e.g., bool i8 vs i1, or _BitInt(N)), StartFunction
+  // allocates ReturnValue with ConvertType(RetTy) (i1 / iN) whereas
+  // EmitDeclRefLValue loads/stores it with ConvertTypeForMem(RetTy) (i8 /
+  // padded int).  Stage through a memory-typed temporary around postcondition
+  // evaluation so result-binding reads/writes are never UB or out-of-bounds.
+  Address SavedReturnValue = Address::invalid();
+  QualType StagedResultTy;
+  SourceLocation StagedLoc;
+  if (auto CRD = CSD->getCanonicalResultName();
+      CRD && ReturnValue.isValid()) {
     QualType ResultTy = CRD->getType();
-    Builder.CreateStore(RV, ReturnValue);
-    if (const auto *RefTy = ResultTy->getAs<ReferenceType>()) {
-      // A reference-returning function.  The slot holds the reference itself
-      // (a pointer) and the binding names the referred-to object, so the
-      // OpaqueValueExpr is of the POINTEE type -- an Expr may not have
-      // reference type, and building one with it asserts here.
-      // EmitDeclRefLValue loads the slot to find that object.
-      //
-      // Nothing needs re-reading afterwards: a write through the binding goes
-      // straight to the referred-to object, and the reference itself is const.
-      QualType Pointee = RefTy->getPointeeType();
-      OVEStore.emplace(CRD->getLocation(), Pointee, VK_LValue, OK_Ordinary,
-                       nullptr);
-      OVEBind.emplace(*this, &OVEStore.value(),
-                      MakeNaturalAlignPointeeAddrLValue(RV, Pointee));
-    } else {
-      OVEStore.emplace(CRD->getLocation(), ResultTy, VK_LValue, OK_Ordinary,
-                       nullptr);
-      OVEBind.emplace(*this, &OVEStore.value(),
-                      MakeAddrLValue(ReturnValue, ResultTy));
-      BoundToReturnSlot = true;
+    if (!ResultTy->isReferenceType() && hasScalarEvaluationKind(ResultTy) &&
+        ReturnValue.getElementType() != ConvertTypeForMem(ResultTy)) {
+      SavedReturnValue = ReturnValue;
+      StagedResultTy = ResultTy;
+      StagedLoc = CRD->getLocation();
+      llvm::Value *ScalarVal = RV ? RV : Builder.CreateLoad(SavedReturnValue);
+      ReturnValue = CreateMemTemp(ResultTy, "contract.retval.mem");
+      EmitStoreOfScalar(ScalarVal, MakeAddrLValue(ReturnValue, ResultTy),
+                        /*isInit=*/true);
+    } else if (RV) {
+      Builder.CreateStore(RV, ReturnValue);
     }
   }
-  ContractResultBoundToReturnSlot = BoundToReturnSlot;
+  ContractResultBoundToReturnSlot = false;
 
   // Restore the caller's setting afterwards rather than forcing debug info
   // back on.
@@ -4771,29 +4764,19 @@ llvm::Value *CodeGenFunction::EmitPostContracts(llvm::Value *RV) {
     Builder.SetCurrentDebugLocation(SavedDebugLoc);
   DisableDebugInfo = SavedDisableDebugInfo;
 
-  // The result binding names the return slot -- OVEBind above bound it to
-  // ReturnValue, after storing RV there -- so a predicate that mutates it
-  // has written to that slot and RV is now stale.  The caller is about to
-  // return RV, so re-read it.
-  //
-  // A predicate we evaluate is evaluated faithfully: [basic.contract.eval]
-  // permits not evaluating one, but not evaluating one and then discarding
-  // what it did.  GCC makes the same mutation observable.
-  //
-  // Only when we did the store: with no result name there is nothing bound
-  // to the slot, and with no RV there is nothing to re-read.
-  //
-  // And only when a plain load reproduces what the caller is returning.  RV
-  // is not always a straight load of the slot -- a small class comes back
-  // coerced to some other type ({ i64, i64 } for a four-int struct, i32 for a
-  // one-int struct) -- and re-reading the slot there yields the wrong IR type
-  // and a broken module.  Comparing the types keeps this to the case the
-  // epilogue itself would have loaded.  An indirectly-returned (sret) result
-  // needs nothing: the callee writes the caller's object directly, so the
-  // mutation is already visible.
-  if (BoundToReturnSlot && HaveInsertPoint() &&
-      RV->getType() == ReturnValue.getElementType())
+  if (SavedReturnValue.isValid()) {
+    if (HaveInsertPoint()) {
+      llvm::Value *Updated = EmitLoadOfScalar(
+          MakeAddrLValue(ReturnValue, StagedResultTy), StagedLoc);
+      Builder.CreateStore(Updated, SavedReturnValue);
+      if (RV)
+        RV = Updated;
+    }
+    ReturnValue = SavedReturnValue;
+  } else if (RV && HaveInsertPoint() && ReturnValue.isValid() &&
+             RV->getType() == ReturnValue.getElementType()) {
     RV = Builder.CreateLoad(ReturnValue, "contract.post.retval");
+  }
 
   return RV;
 }

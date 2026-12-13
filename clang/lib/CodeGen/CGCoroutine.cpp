@@ -1127,6 +1127,15 @@ void CodeGenFunction::EmitCoroutineBody(const CoroutineBodyStmt &S) {
       if (auto *AI = dyn_cast_or_null<llvm::AllocaInst>(Slot))
         AI->setMetadata(llvm::LLVMContext::MD_coro_outside_frame,
                         llvm::MDNode::get(CGM.getLLVMContext(), {}));
+  // Keep a register-returned ReturnValue alloca outside the coroutine frame
+  // even on the DirectEmit path, so postconditions inspecting the result
+  // binding never spill ReturnValue into a frame that may be freed before
+  // RetBB executes.
+  if (ReturnValue.isValid())
+    if (auto *AI = dyn_cast_or_null<llvm::AllocaInst>(
+            ReturnValue.getBasePointer()))
+      AI->setMetadata(llvm::LLVMContext::MD_coro_outside_frame,
+                      llvm::MDNode::get(CGM.getLLVMContext(), {}));
 
   // LLVM require the frontend to mark the coroutine.
   CurFn->setPresplitCoroutine();

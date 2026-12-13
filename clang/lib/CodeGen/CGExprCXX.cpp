@@ -264,6 +264,19 @@ RValue CodeGenFunction::EmitCXXMemberOrOperatorMemberCallExpr(
       // we don't have support for that yet, so do a virtual call.
       DevirtualizedMethod = nullptr;
     }
+    // P3097: devirtualizing to a different overrider would bypass the
+    // statically named virtual function's interface contracts.
+    if (DevirtualizedMethod && getLangOpts().ContractsP3097 &&
+        DevirtualizedMethod->getCanonicalDecl() != MD->getCanonicalDecl() &&
+        MD->hasContractsInEffect()) {
+      for (const ContractStmt *CS : MD->contracts()) {
+        if (CS->ensureRuntimeSemantic(getContext(), MD->getDeclContext()) !=
+            ContractEvaluationSemantic::Ignore) {
+          DevirtualizedMethod = nullptr;
+          break;
+        }
+      }
+    }
   }
 
   bool TrivialAssignment = MD->isMemcpyEquivalentSpecialMember(getContext());

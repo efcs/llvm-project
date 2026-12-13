@@ -206,6 +206,8 @@ bool Sema::isReplaceableContractViolationHandler(const FunctionDecl *FD) {
   if (!FD->getDeclName().isIdentifier() ||
       FD->getName() != "handle_contract_violation")
     return false;
+  if (FD->isFunctionTemplateSpecialization())
+    return false;
   if (!FD->getDeclContext()->getRedeclContext()->isTranslationUnit())
     return false;
   // [dcl.fct.def.replace] constrains a declaration of the replaceable

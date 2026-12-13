@@ -10427,7 +10427,6 @@ enum ViolationInfoField : unsigned {
   VIF_Line,       // unsigned
   VIF_Column,     // unsigned
   VIF_Comment,    // const char *
-  VIF_Message,    // const char *, null for no message
   VIF_Count
 };
 
@@ -10450,8 +10449,7 @@ CreateBuiltinContractViolationRecordDecl(const ASTContext *Context) {
       Pt{ConstStrLiteralTy, "__function_"},
       Pt{Context->UnsignedIntTy, "__line_"},
       Pt{Context->UnsignedIntTy, "__column_"},
-      Pt{ConstStrLiteralTy, "__comment_"},
-      Pt{ConstStrLiteralTy, "__message_"}};
+      Pt{ConstStrLiteralTy, "__comment_"}};
   const auto NumFields = FieldInfo.size();
 
   // Create fields
@@ -10475,34 +10473,25 @@ UnnamedGlobalConstantDecl *
 ASTContext::BuildViolationObject(const ContractStmt *CS,
                                  const FunctionDecl *CurDecl) {
   assert(CS);
-  // The violation object's message is null when the assertion has no
-  // message (getUserMessage), so "no message" is distinguishable from an
-  // explicit empty message ("").
-  std::string MsgStorage;
-  std::optional<StringRef> Message;
-  bool HasMessage = false;
-  if (HasMessage) {
-    MsgStorage = CS->getUserMessage(*this);
-    Message = MsgStorage;
-  }
   // An assertion read from an AST file carries its location, which needs
   // no source file to report.
   if (CS->hasRecordedSource())
     return BuildViolationObject(CS->getRecordedFile(), CS->getRecordedLine(),
                                 CS->getRecordedColumn(), CS->getComment(*this),
-                                Message, CurDecl);
+                                CurDecl);
   PresumedLoc PLoc = getSourceManager().getPresumedLoc(
       getSourceManager().getExpansionRange(CS->getBeginLoc()).getEnd());
+  if (!PLoc.isValid())
+    return BuildViolationObject("", 0, 0, CS->getComment(*this), CurDecl);
   return BuildViolationObject(PLoc.getFilename(), PLoc.getLine(),
-                              PLoc.getColumn(), CS->getComment(*this), Message,
-                              CurDecl);
+                              PLoc.getColumn(), CS->getComment(*this), CurDecl);
 }
 
 // The violation object for an assertion at a presumed location: the source
 // file it names, its line and column.
 UnnamedGlobalConstantDecl *ASTContext::BuildViolationObject(
     StringRef File, unsigned Line, unsigned Column, StringRef Comment,
-    std::optional<StringRef> Message, const FunctionDecl *CurDecl) {
+    const FunctionDecl *CurDecl) {
   auto &Ctx = *this;
 
   auto MakeStringLiteral = [&](StringRef Tmp) {
@@ -10543,9 +10532,6 @@ UnnamedGlobalConstantDecl *ASTContext::BuildViolationObject(
   Value.getStructField(VIF_Column) =
       APValue(Ctx.MakeIntValue(Column, Ctx.UnsignedIntTy));
   Value.getStructField(VIF_Comment) = MakeStringLiteral(Comment);
-  // Null for no message (see above).
-  Value.getStructField(VIF_Message) =
-      Message ? MakeStringLiteral(*Message) : MakeNullPtr();
   QualType QT =
       Ctx.getBuiltinContractViolationRecordType().getUnqualifiedType();
   UnnamedGlobalConstantDecl *GV = Ctx.getUnnamedGlobalConstantDecl(QT, Value);

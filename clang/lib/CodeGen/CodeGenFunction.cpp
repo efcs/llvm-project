@@ -1394,16 +1394,14 @@ void CodeGenFunction::StartFunction(GlobalDecl GD, QualType RetTy,
         if (CS->getContractKind() == ContractKind::Post)
           HasPostcondition = true;
 
-    if (HasPostcondition)
-      if (const auto *RD = RetTy->getAsCXXRecordDecl())
-        if (RD->hasDefinition() && !RD->hasTrivialDestructor()) {
-          llvm::Value *Zero = Builder.getFalse();
-          RawAddress Flag = CreateTempAlloca(Zero->getType(), CharUnits::One(),
-                                             "retval.live");
-          EnsureInsertPoint();
-          Builder.CreateStore(Zero, Flag);
-          ReturnValueLiveFlag = Flag.getPointer();
-        }
+    if (HasPostcondition && RetTy.isDestructedType()) {
+      llvm::Value *Zero = Builder.getFalse();
+      RawAddress Flag = CreateTempAlloca(Zero->getType(), CharUnits::One(),
+                                         "retval.live");
+      EnsureInsertPoint();
+      Builder.CreateStore(Zero, Flag);
+      ReturnValueLiveFlag = Flag.getPointer();
+    }
   }
 
   // Emit OpenMP specific initialization of the device functions.
@@ -1620,14 +1618,9 @@ namespace {
 // (the body-throws path must destroy them without evaluating predicates).
 struct EmitPendingPostContracts final : EHScopeStack::Cleanup {
   void Emit(CodeGenFunction &CGF, Flags flags) override {
-    const auto *FD = dyn_cast_or_null<FunctionDecl>(CGF.CurCodeDecl);
-    llvm::Value *RV = nullptr;
-    if (FD && CGF.ReturnValue.isValid() &&
-        !CodeGenFunction::hasAggregateEvaluationKind(FD->getReturnType()))
-      RV = CGF.Builder.CreateLoad(CGF.ReturnValue);
-    // As the plain epilogue does: the returned object is live, and a handler
-    // that throws must destroy it ([except.ctor]/2).
-    CGF.EmitPostContractsWithRetvalCleanup(RV);
+    // ReturnValue already holds the uncoerced return value; emit postconditions
+    // directly without an intermediate load/store round-trip.
+    CGF.EmitPostContractsWithRetvalCleanup(nullptr);
   }
 };
 } // end anonymous namespace

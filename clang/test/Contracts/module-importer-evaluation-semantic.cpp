@@ -34,19 +34,19 @@ import M;
 int use(int v) { return f(v) + t(v); }
 
 // CHECK-LABEL: define linkonce_odr noundef i32 @_ZW1M1fi(
-// ENFORCE: call void @__cxa_contract_violation_pre_enforce_pf(
+// ENFORCE: call void @__cxa_contract_violation_pre_enforce_pf_noexcept(
 // ENFORCE-NEXT: unreachable
-// ENFORCE: call void @__cxa_contract_violation_post_enforce_pf(
-// ENFORCE: call void @__cxa_contract_violation_assert_enforce_pf(
-// OBSERVE: call void @__cxa_contract_violation_pre_observe_pf(
+// ENFORCE: call void @__cxa_contract_violation_post_enforce_pf_noexcept(
+// ENFORCE: call void @__cxa_contract_violation_assert_enforce_pf_noexcept(
+// OBSERVE: call void @__cxa_contract_violation_pre_observe_pf_noexcept(
 // OBSERVE-NEXT: br label %contract.end
-// OBSERVE: call void @__cxa_contract_violation_assert_observe_pf(
-// OBSERVE: call void @__cxa_contract_violation_post_observe_pf(
+// OBSERVE: call void @__cxa_contract_violation_assert_observe_pf_noexcept(
+// OBSERVE: call void @__cxa_contract_violation_post_observe_pf_noexcept(
 // QUICK: contract.violation.trap.handler:
 // QUICK-NEXT: call void @llvm.trap()
 // CHECK-LABEL: define linkonce_odr noundef i32 @_ZW1M1tIiET_S1_(
-// ENFORCE: call void @__cxa_contract_violation_pre_enforce_pf(
-// OBSERVE: call void @__cxa_contract_violation_pre_observe_pf(
+// ENFORCE: call void @__cxa_contract_violation_pre_enforce_pf_noexcept(
+// OBSERVE: call void @__cxa_contract_violation_pre_observe_pf_noexcept(
 // QUICK: call void @llvm.trap()
 
 // IGNORE-NOT: __cxa_contract_violation

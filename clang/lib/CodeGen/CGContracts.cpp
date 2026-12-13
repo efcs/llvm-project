@@ -20,6 +20,7 @@
 #include "TargetInfo.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/DeclCXX.h"
+#include "clang/AST/RecordLayout.h"
 #include "clang/AST/StmtCXX.h"
 #include "clang/Basic/DiagnosticFrontend.h"
 #include "clang/Basic/SourceManager.h"
@@ -42,8 +43,6 @@ constexpr ContractEvaluationSemantic QuickEnforce =
     ContractEvaluationSemantic::QuickEnforce;
 constexpr ContractEvaluationSemantic Observe =
     ContractEvaluationSemantic::Observe;
-constexpr ContractEvaluationSemantic Ignore =
-    ContractEvaluationSemantic::Ignore;
 constexpr ContractDetectionMode PredicateFailed =
     ContractDetectionMode::PredicateFailed;
 
@@ -103,8 +102,6 @@ struct SharedEnforceBlock {
 
     CGF.EmitCxaContractViolationCall(Kind, Enforce, PredicateFailed,
                                      This.IncomingPHI);
-    CGF.Builder.CreateUnreachable();
-    CGF.Builder.ClearInsertionPoint();
     CGF.Builder.restoreIP(SavedIP);
 
     return This;
@@ -232,10 +229,33 @@ CodeGenFunction::GetSharedContractViolationTrapBlock(bool Create) {
 // New ABI: __cxa_contract_violation_* entry points
 // -------------------------------------------------------------------
 
-// Map (kind, semantic, mode) to the entry point name string.
+static bool isContractCallNoexcept(CodeGenFunction &CGF) {
+  if (!CGF.getLangOpts().Exceptions)
+    return true;
+  // If the innermost active EH scope is a Terminate scope with no intervening
+  // Catch, Filter, or EHCleanup, an escaping exception terminates immediately
+  // without running any local cleanups, so the _noexcept entry point avoids a
+  // landing pad altogether.
+  for (auto I = CGF.EHStack.begin(), E = CGF.EHStack.end(); I != E; ++I) {
+    switch (I->getKind()) {
+    case EHScope::Terminate:
+      return true;
+    case EHScope::Cleanup:
+      if (cast<EHCleanupScope>(*I).isEHCleanup())
+        return false;
+      continue;
+    case EHScope::Catch:
+    case EHScope::Filter:
+      return false;
+    }
+  }
+  return false;
+}
+
+// Map (kind, semantic, mode, is_noexcept) to the entry point name string.
 static std::string GetCxaEntryPointName(
     ContractKind Kind, ContractEvaluationSemantic Semantic,
-    ContractDetectionMode Mode,
+    ContractDetectionMode Mode, bool IsNoexcept,
     const ContractViolationCallExtras &Extras) {
   const char *KindStr = nullptr;
   switch (Kind) {
@@ -264,20 +284,20 @@ static std::string GetCxaEntryPointName(
   const char *ModeStr = Mode == PredicateFailed ? "pf" : "ex";
 
   std::string Name = (llvm::Twine("__cxa_contract_violation_") + KindStr +
-                      "_" + SemStr + "_" + ModeStr)
+                      "_" + SemStr + "_" + ModeStr +
+                      (IsNoexcept ? "_noexcept" : ""))
                          .str();
   return Name;
 }
 
 // Get or create the per-TU descriptor table global constant \p Name.
-// Basic layout (3 entries): source_location, comment, message, then one
-// pointer-sized field for each of \p ExtraFieldIDs, in order.
-// The descriptor table is a packed struct matching __cxa_descriptor_table_t:
+// Basic layout (2 entries): source_location (0x01) and comment (0x02).
+// The descriptor table matches __cxa_descriptor_table_t (aligned to
+// alignof(__cxa_descriptor_data_t)):
 //   header (1 byte), num_entries (1 byte), field_ids[N], padding, offsets[N]
 static llvm::Constant *
 getOrCreateDescriptorTable(CodeGenModule &CGM,
-                           StringRef Name = "__clang_contract_desc_basic",
-                           ArrayRef<uint8_t> ExtraFieldIDs = {}) {
+                           StringRef Name = "__clang_contract_desc_basic") {
   // The tables are internal, which getGlobalVariable skips unless asked.
   if (auto *Existing =
           CGM.getModule().getGlobalVariable(Name, /*AllowInternal=*/true))
@@ -287,46 +307,26 @@ getOrCreateDescriptorTable(CodeGenModule &CGM,
   llvm::Type *I8Ty = llvm::Type::getInt8Ty(LLVMCtx);
   llvm::Type *PtrSizeTy = CGM.IntPtrTy;
 
-  // Data block layout (basic, 8 fields):
-  //   [0] const void* __descriptor_    (ptr size)
-  //   [1] const void* __next_          (ptr size)
-  //   [2] const char* __file_          (ptr size)
-  //   [3] const char* __function_      (ptr size)
-  //   [4] unsigned    __line_          (4 bytes)
-  //   [5] unsigned    __column_        (4 bytes)
-  //   [6] const char* __comment_       (ptr size)
-  //   [7] const char* __message_       (ptr size)
-  // followed by the extra fields (ptr size each).
-
+  // Derive field offsets directly from the builtin violation record's layout
+  // rather than hardcoding pointer/integer sizes:
+  //   [0] __descriptor_, [1] __next_,
+  //   [2] __file_, [3] __function_, [4] __line_, [5] __column_,
+  //   [6] __comment_
+  const RecordDecl *ViolationRD =
+      CGM.getContext().getBuiltinContractViolationRecordDecl();
+  const ASTRecordLayout &Layout =
+      CGM.getContext().getASTRecordLayout(ViolationRD);
   const llvm::DataLayout &DL = CGM.getModule().getDataLayout();
   unsigned PtrSize = DL.getPointerSize();
 
-  uint64_t OffSrcLoc = 2 * PtrSize;
-  uint64_t OffComment = 4 * PtrSize + 8;
-  uint64_t OffMessage = 5 * PtrSize + 8;
+  uint64_t OffSrcLoc = Layout.getFieldOffset(2) / 8;
+  uint64_t OffComment = Layout.getFieldOffset(6) / 8;
 
-  SmallVector<uint8_t, 6> FieldIDs;
-  SmallVector<uint64_t, 6> Offsets;
-
-  FieldIDs.push_back(0x01);
-  Offsets.push_back(OffSrcLoc);
-  FieldIDs.push_back(0x02);
-  Offsets.push_back(OffComment);
-  FieldIDs.push_back(0x03);
-  Offsets.push_back(OffMessage);
-
-  // Fields 0-3 are PtrSize each. Fields 4-5 (line, column) are 4 bytes
-  // each (8 bytes total). Field 6 onward are PtrSize each.
-  // offset(field_i) for i >= 6 = (i - 2) * PtrSize + 8
-  unsigned NextField = 8;
-  for (uint8_t FieldID : ExtraFieldIDs) {
-    FieldIDs.push_back(FieldID);
-    Offsets.push_back((NextField - 2) * PtrSize + 8);
-    ++NextField;
-  }
+  SmallVector<uint8_t, 2> FieldIDs = {0x01, 0x02};
+  SmallVector<uint64_t, 2> Offsets = {OffSrcLoc, OffComment};
 
   unsigned NumEntries = FieldIDs.size();
-  uint8_t Header = (1u << 4) | 0x2;
+  uint8_t Header = (1u << 4) | 0x2; // table_version = 1, vendor = Clang
 
   unsigned HeaderSize = 2 + NumEntries;
   unsigned AlignTo = PtrSize;
@@ -338,7 +338,7 @@ getOrCreateDescriptorTable(CodeGenModule &CGM,
   ElemTypes.push_back(llvm::ArrayType::get(PtrSizeTy, NumEntries));
 
   llvm::StructType *DescTy = llvm::StructType::get(LLVMCtx, ElemTypes,
-                                                   /*isPacked=*/true);
+                                                   /*isPacked=*/false);
 
   SmallVector<llvm::Constant *, 16> HeaderBytes;
   HeaderBytes.push_back(llvm::ConstantInt::get(I8Ty, Header));
@@ -351,7 +351,7 @@ getOrCreateDescriptorTable(CodeGenModule &CGM,
   llvm::Constant *HeaderArr = llvm::ConstantArray::get(
       llvm::ArrayType::get(I8Ty, ByteCount), HeaderBytes);
 
-  SmallVector<llvm::Constant *, 6> OffsetConsts;
+  SmallVector<llvm::Constant *, 4> OffsetConsts;
   for (uint64_t Off : Offsets)
     OffsetConsts.push_back(llvm::ConstantInt::get(PtrSizeTy, Off));
 
@@ -364,6 +364,7 @@ getOrCreateDescriptorTable(CodeGenModule &CGM,
   auto *GV =
       new llvm::GlobalVariable(CGM.getModule(), DescTy, /*isConstant=*/true,
                                llvm::GlobalValue::InternalLinkage, Init, Name);
+  GV->setAlignment(DL.getPointerABIAlignment(0));
   GV->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
 
   return GV;
@@ -374,8 +375,10 @@ void CodeGenFunction::EmitCxaContractViolationCall(
     ContractDetectionMode Mode, llvm::Value *DataBlockPtr,
     ContractViolationCallExtras Extras) {
   bool IsEnforce = isEnforcingContractSemantic(Semantic);
+  bool IsNoexcept = isContractCallNoexcept(*this);
 
-  std::string EntryName = GetCxaEntryPointName(Kind, Semantic, Mode, Extras);
+  std::string EntryName =
+      GetCxaEntryPointName(Kind, Semantic, Mode, IsNoexcept, Extras);
 
   auto &Ctx = getContext();
   CanQualType ArgTypes[1] = {Ctx.VoidPtrTy};
@@ -387,20 +390,34 @@ void CodeGenFunction::EmitCxaContractViolationCall(
   llvm::FunctionType *VFTy = CGM.getTypes().GetFunctionType(VFuncInfo);
   llvm::FunctionCallee VFunc = CGM.CreateRuntimeFunction(VFTy, EntryName);
 
-  // Mark enforce entry points as noreturn.
-  if (IsEnforce) {
-    if (auto *Fn = dyn_cast<llvm::Function>(VFunc.getCallee()))
+  // Mark enforce entry points as noreturn, and _noexcept variants as nounwind.
+  if (auto *Fn = dyn_cast<llvm::Function>(VFunc.getCallee())) {
+    if (IsEnforce)
       Fn->addFnAttr(llvm::Attribute::NoReturn);
+    if (IsNoexcept)
+      Fn->addFnAttr(llvm::Attribute::NoUnwind);
   }
 
   if (IsEnforce) {
     llvm::Value *Args[1] = {DataBlockPtr};
-    EmitNoreturnRuntimeCallOrInvoke(VFunc, Args);
+    if (IsNoexcept) {
+      llvm::CallInst *Call = EmitNounwindRuntimeCall(VFunc, Args);
+      Call->setDoesNotReturn();
+      Builder.CreateUnreachable();
+    } else {
+      EmitNoreturnRuntimeCallOrInvoke(VFunc, Args);
+    }
     Builder.ClearInsertionPoint();
   } else {
-    CallArgList Args;
-    Args.add(RValue::get(DataBlockPtr), getContext().VoidPtrTy);
-    EmitCall(VFuncInfo, CGCallee::forDirect(VFunc), ReturnValueSlot(), Args);
+    llvm::Value *Args[1] = {DataBlockPtr};
+    if (IsNoexcept) {
+      EmitNounwindRuntimeCall(VFunc, Args);
+    } else {
+      CallArgList CallArgs;
+      CallArgs.add(RValue::get(DataBlockPtr), getContext().VoidPtrTy);
+      EmitCall(VFuncInfo, CGCallee::forDirect(VFunc), ReturnValueSlot(),
+               CallArgs);
+    }
   }
 }
 
@@ -427,11 +444,9 @@ static CXXTryStmt *BuildContractCatchAllTry(SourceLocation Loc,
   return CXXTryStmt::Create(Ctx, Loc, TryBody, Catch);
 }
 
-// Build the violation-info global constant (data block) for a contract, with
-// the descriptor-table pointer patched in.  One per data block: the data
-// block is uniqued, and every patched copy of it points at the same basic
-// descriptor table, so a contract emitted more than once reuses the first
-// copy.
+// Build the violation-info global constant (data block) for a contract,
+// patching the descriptor-table pointer into field 0 in place so no dead
+// unpatched duplicate global is left in the module.
 static llvm::Constant *
 FinishViolationInfo(CodeGenFunction &CGF,
                     UnnamedGlobalConstantDecl *ViolationGV) {
@@ -441,27 +456,18 @@ FinishViolationInfo(CodeGenFunction &CGF,
           .getPointer();
 
   if (auto *OrigGV = dyn_cast<llvm::GlobalVariable>(DataGV)) {
-    if (llvm::GlobalVariable *Patched = CGM.getModule().getGlobalVariable(
-            (OrigGV->getName() + ".patched").str(), /*AllowInternal=*/true))
-      return Patched;
-    llvm::Constant *DescTable = getOrCreateDescriptorTable(CGM);
-    llvm::Constant *OrigInit = OrigGV->getInitializer();
-    if (auto *OrigStruct = dyn_cast<llvm::ConstantStruct>(OrigInit)) {
-      SmallVector<llvm::Constant *, 8> NewFields;
-      for (unsigned i = 0; i < OrigStruct->getNumOperands(); ++i) {
-        if (i == 0)
-          NewFields.push_back(DescTable);
-        else
+    if (auto *OrigStruct =
+            dyn_cast_or_null<llvm::ConstantStruct>(OrigGV->getInitializer())) {
+      if (OrigStruct->getNumOperands() > 0 &&
+          OrigStruct->getOperand(0)->isNullValue()) {
+        llvm::Constant *DescTable = getOrCreateDescriptorTable(CGM);
+        SmallVector<llvm::Constant *, 8> NewFields;
+        NewFields.push_back(DescTable);
+        for (unsigned i = 1; i < OrigStruct->getNumOperands(); ++i)
           NewFields.push_back(OrigStruct->getOperand(i));
+        OrigGV->setInitializer(
+            llvm::ConstantStruct::get(OrigStruct->getType(), NewFields));
       }
-      llvm::Constant *NewInit =
-          llvm::ConstantStruct::get(OrigStruct->getType(), NewFields);
-      auto *PatchedGV = new llvm::GlobalVariable(
-          CGM.getModule(), OrigStruct->getType(),
-          /*isConstant=*/true, llvm::GlobalValue::InternalLinkage, NewInit,
-          OrigGV->getName() + ".patched");
-      PatchedGV->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
-      return PatchedGV;
     }
   }
   return DataGV;
@@ -570,15 +576,14 @@ void CodeGenFunction::emitCheckForSemantic(
   CurrentContractRAII CurContractRAII(*this, CCInfo);
 
   llvm::Value *BranchOn;
-  bool GuardPredicate = getLangOpts().Exceptions && S.predicateCanThrow();
+  bool GuardPredicate = getLangOpts().CXXExceptions && S.predicateCanThrow();
   if (GuardPredicate) {
     // Base P2900 evaluation_exception: a predicate that itself throws is a
     // violation with detection_mode ExceptionRaised.  Evaluate the predicate
     // inside a synthetic catch-all try (emitting both the guarded predicate and
     // the handler as direct IR), storing the predicate's boolean into a slot
-    // pre-initialized to true so that, if it threw, the post-catch load makes
-    // the assertion appear failed and falls through to the predicate-false
-    // path.
+    // pre-initialized to true so that, if it threw (under observe), the
+    // post-catch load skips the predicate-false path and continues to End.
     Address EHPredicateStore = CreateTempAlloca(
         Builder.getInt1Ty(), CharUnits::One(), "contract.pred.value");
     Builder.CreateStore(Builder.getTrue(), EHPredicateStore);
@@ -704,7 +709,8 @@ static bool interfaceContractsTerminateOnThrow(CodeGenFunction &CGF,
 
 llvm::Function *
 CodeGenModule::getOrEmitVirtualContractWrapper(const CXXMethodDecl *MD) {
-  auto It = VirtualContractWrappers.find(MD);
+  const CXXMethodDecl *CanonMD = MD->getCanonicalDecl();
+  auto It = VirtualContractWrappers.find(CanonMD);
   if (It != VirtualContractWrappers.end())
     return It->second;
 
@@ -720,12 +726,23 @@ CodeGenModule::getOrEmitVirtualContractWrapper(const CXXMethodDecl *MD) {
     OS << ".__contract_wrapper";
   }
 
-  // Create the function with internal linkage.
+  // Create the function with internal linkage and proper ABI/target attributes
+  // (sret, byval, signext/zeroext, calling convention, uwtable, target-cpu).
   llvm::Function *WrapperFn = llvm::Function::Create(
-      FnTy, llvm::GlobalValue::InternalLinkage, WrapperName, &getModule());
+      FnTy, llvm::GlobalValue::InternalLinkage,
+      getDataLayout().getProgramAddressSpace(), WrapperName, &getModule());
+  SetLLVMFunctionAttributes(GlobalDecl(MD), FnInfo, WrapperFn,
+                            /*IsThunk=*/true);
+  SetLLVMFunctionAttributesForDefinition(MD, WrapperFn);
+  getTargetCodeGenInfo().setTargetAttributes(MD, WrapperFn, *this);
+  // The wrapper runs contract checks and calls through the vtable, so strip
+  // conflicting inline/memory attributes inherited from MD before marking
+  // NoInline.
+  WrapperFn->removeFnAttr(llvm::Attribute::AlwaysInline);
+  WrapperFn->removeFnAttr(llvm::Attribute::Memory);
   WrapperFn->addFnAttr(llvm::Attribute::NoInline);
 
-  VirtualContractWrappers[MD] = WrapperFn;
+  VirtualContractWrappers[CanonMD] = WrapperFn;
 
   // Emit the wrapper body.
   CodeGenFunction CGF(*this);
@@ -914,8 +931,14 @@ RValue CodeGenFunction::EmitCallWithCallSiteContracts(
     if (ResultTy->isVoidType()) {
       EmitPostContracts(nullptr);
     } else if (RV.isScalar()) {
-      ReturnValue = CreateIRTempWithoutCast(ResultTy, "contract.retval");
-      ScalarResult = EmitPostContracts(RV.getScalarVal());
+      ReturnValue = CreateMemTemp(ResultTy, "contract.retval");
+      EmitStoreOfScalar(RV.getScalarVal(),
+                        MakeAddrLValue(ReturnValue, ResultTy),
+                        /*isInit=*/true);
+      EmitPostContracts(nullptr);
+      if (HaveInsertPoint())
+        ScalarResult = EmitLoadOfScalar(MakeAddrLValue(ReturnValue, ResultTy),
+                                        CE->getExprLoc());
     } else if (RV.isComplex()) {
       ReturnValue = CreateMemTemp(ResultTy, "contract.retval");
       EmitStoreOfComplex(RV.getComplexVal(),
@@ -931,8 +954,10 @@ RValue CodeGenFunction::EmitCallWithCallSiteContracts(
       RunCleanupsScope ResultScope(*this);
       if (getLangOpts().Exceptions)
         if (QualType::DestructionKind DK = ResultTy.isDestructedType())
-          pushDestroy(EHCleanup, ReturnValue, ResultTy, getDestroyer(DK),
-                      /*useEHCleanupForArray=*/true);
+          if (DK != QualType::DK_nontrivial_c_struct ||
+              CallSlot.isExternallyDestructed())
+            pushDestroy(EHCleanup, ReturnValue, ResultTy, getDestroyer(DK),
+                        /*useEHCleanupForArray=*/true);
       EmitPostContracts(nullptr);
       ResultScope.ForceCleanup();
     }
@@ -986,6 +1011,22 @@ void CodeGenFunction::EmitVirtualContractWrapperBody(llvm::Function *Fn,
   CurCodeDecl = MD;
   CurFuncDecl = MD;
   MapContractParameters(MD);
+  // If any parameter is destroyed in the callee (e.g. [[clang::trivial_abi]]),
+  // the wrapper owns it until the virtual call runs. Push a cleanup so a
+  // throwing interface precondition does not leak it, and deactivate it as
+  // control transfers to the virtual callee.
+  for (const ParmVarDecl *PD : MD->parameters()) {
+    QualType Ty = PD->getType();
+    if (Ty->isRecordType() &&
+        Ty->castAsRecordDecl()->isParamDestroyedInCallee()) {
+      if (QualType::DestructionKind DtorKind =
+              PD->needsDestruction(getContext())) {
+        Address DeclPtr = LocalDeclMap.find(PD)->second;
+        pushDestroy(DtorKind, DeclPtr, Ty);
+        CalleeDestructedParamCleanups[PD] = EHStack.stable_begin();
+      }
+    }
+  }
   // The interface contracts are evaluated as in MD's body: for a noexcept
   // MD, an exception from a violation handler, the selector, or a capture
   // terminates the program rather than leave the wrapper (the vtable call is
@@ -1006,8 +1047,15 @@ void CodeGenFunction::EmitVirtualContractWrapperBody(llvm::Function *Fn,
   CallArgList CallArgs;
   QualType ThisType = MD->getThisType();
   CallArgs.add(RValue::get(LoadCXXThis()), ThisType);
-  for (const ParmVarDecl *PD : MD->parameters())
+  for (const ParmVarDecl *PD : MD->parameters()) {
     EmitDelegateCallArg(CallArgs, PD, SourceLocation());
+    if (auto It = CalleeDestructedParamCleanups.find(PD);
+        It != CalleeDestructedParamCleanups.end()) {
+      llvm::Instruction *IsActive =
+          Builder.CreateFlagLoad(llvm::Constant::getNullValue(Int8PtrTy));
+      CallArgs.addArgCleanupDeactivation(It->second, IsActive);
+    }
+  }
 
   // Use virtual call mechanism.
   llvm::FunctionType *CallFnTy = CGM.getTypes().GetFunctionType(FnInfo);
@@ -1027,26 +1075,44 @@ void CodeGenFunction::EmitVirtualContractWrapperBody(llvm::Function *Fn,
   RValue RV = EmitCall(FnInfo, Callee, Slot, CallArgs, &CallOrInvoke);
 
   // Phase 3: Emit interface postconditions using the standard path.
-  llvm::Value *RetVal = (!ResultType->isVoidType() && Slot.isNull())
-                            ? RV.getScalarVal()
-                            : nullptr;
   // The call has initialized the returned object, which a handler that
   // throws must destroy ([except.ctor]/2).  A thunk gets no live flag from
   // StartFunction, so make one here, set now that the object exists.
   if (getLangOpts().Exceptions && !Slot.isNull())
-    if (const auto *RD = ResultType->getAsCXXRecordDecl();
-        RD && RD->hasDefinition() && !RD->hasTrivialDestructor()) {
+    if (ResultType.isDestructedType()) {
       RawAddress Flag = CreateTempAlloca(Builder.getInt1Ty(), CharUnits::One(),
                                          "retval.live");
       Builder.CreateStore(Builder.getTrue(), Flag);
       ReturnValueLiveFlag = Flag.getPointer();
     }
-  // A predicate may mutate through the result binding, which names the return
-  // slot, so take back whatever EmitPostContracts leaves there -- the same
-  // reason the ordinary epilogue does.
-  if (llvm::Value *NewRetVal = EmitPostContractsWithRetvalCleanup(RetVal);
-      NewRetVal && NewRetVal != RetVal)
-    RV = RValue::get(NewRetVal);
+
+  if (ResultType->isVoidType() || !Slot.isNull()) {
+    EmitPostContractsWithRetvalCleanup(nullptr);
+  } else if (RV.isComplex()) {
+    Address SavedReturnValue = ReturnValue;
+    ReturnValue = CreateMemTemp(ResultType, "contract.retval");
+    EmitStoreOfComplex(RV.getComplexVal(),
+                       MakeAddrLValue(ReturnValue, ResultType),
+                       /*isInit=*/true);
+    EmitPostContractsWithRetvalCleanup(nullptr);
+    if (HaveInsertPoint())
+      RV = RValue::getComplex(EmitLoadOfComplex(
+          MakeAddrLValue(ReturnValue, ResultType), MD->getLocation()));
+    ReturnValue = SavedReturnValue;
+  } else {
+    // Scalar direct return: store into a memory-typed temporary (handling
+    // bool/_BitInt conversions cleanly) and reload any mutation.
+    Address SavedReturnValue = ReturnValue;
+    ReturnValue = CreateMemTemp(ResultType, "contract.retval");
+    EmitStoreOfScalar(RV.getScalarVal(),
+                      MakeAddrLValue(ReturnValue, ResultType),
+                      /*isInit=*/true);
+    EmitPostContractsWithRetvalCleanup(nullptr);
+    if (HaveInsertPoint())
+      RV = RValue::get(EmitLoadOfScalar(
+          MakeAddrLValue(ReturnValue, ResultType), MD->getLocation()));
+    ReturnValue = SavedReturnValue;
+  }
 
   // Emit return via the thunk pattern.
   if (!ResultType->isVoidType() && Slot.isNull())

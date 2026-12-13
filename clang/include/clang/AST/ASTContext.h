@@ -2716,8 +2716,7 @@ public:
   /// \p Line, \p Column.
   UnnamedGlobalConstantDecl *
   BuildViolationObject(StringRef File, unsigned Line, unsigned Column,
-                       StringRef Comment, std::optional<StringRef> Message,
-                       const FunctionDecl *CurDecl);
+                       StringRef Comment, const FunctionDecl *CurDecl);
   /// Retrieve the implicitly-predeclared 'struct type_info' declaration.
   TagDecl *getMSTypeInfoTagDecl() const {
     // Lazily create this type on demand - it's only needed for MS builds.

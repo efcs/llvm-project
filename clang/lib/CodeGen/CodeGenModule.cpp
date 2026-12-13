@@ -7256,17 +7256,92 @@ void CodeGenModule::EmitGlobalFunctionDefinition(GlobalDecl GD,
   if (getLangOpts().OpenMP && D->hasAttr<OMPDeclareTargetDeclAttr>())
     getOpenMPRuntime().emitDeclareTargetFunction(D, GV);
 
-  // Emit __handle_contract_violation as a C-linkage alias for
-  // ::handle_contract_violation when defined at global scope -- including
-  // inside a linkage specification or export block, whose redeclaration
-  // context is the translation unit (as Sema's handler checks test).
-  if (getLangOpts().Contracts && D->getDeclName().isIdentifier() &&
-      D->getName() == "handle_contract_violation" &&
-      D->getDeclContext()->getRedeclContext()->isTranslationUnit() &&
-      !D->isExternC()) {
-    llvm::GlobalAlias::create(Fn->getValueType(), 0,
-                              llvm::GlobalValue::ExternalLinkage,
-                              "__handle_contract_violation", Fn, &getModule());
+  // Emit __handle_contract_violation for a qualifying user replacement of
+  // ::handle_contract_violation(const std::contracts::contract_violation&)
+  // per Itanium Contracts ABI §8.4: global namespace, C++ language linkage,
+  // external linkage, non-template, non-inline, void return, exact parameter
+  // type, default visibility, and marked llvm.used so LTO cannot strip it.
+  auto isReplaceableContractHandler = [](const FunctionDecl *FD) -> bool {
+    if (!FD->getDeclName().isIdentifier() ||
+        FD->getName() != "handle_contract_violation")
+      return false;
+    if (!FD->getDeclContext()->getRedeclContext()->isTranslationUnit())
+      return false;
+    if (FD->isExternC() || FD->isFunctionTemplateSpecialization() ||
+        FD->isInlineSpecified() || !FD->isExternallyVisible())
+      return false;
+    if (FD->isVariadic() || FD->getNumParams() != 1 ||
+        !FD->getReturnType()->isVoidType())
+      return false;
+    QualType ParmTy = FD->getParamDecl(0)->getType();
+    if (!ParmTy->isLValueReferenceType())
+      return false;
+    QualType RefTy = ParmTy->getPointeeType();
+    if (RefTy.getQualifiers() != Qualifiers::fromCVRMask(Qualifiers::Const))
+      return false;
+    const CXXRecordDecl *RD = RefTy->getAsCXXRecordDecl();
+    if (!RD || !RD->getIdentifier() || RD->getName() != "contract_violation")
+      return false;
+    const auto *NS = dyn_cast_or_null<NamespaceDecl>(
+        RD->getDeclContext()->getEnclosingNamespaceContext());
+    while (NS && NS->isInline())
+      NS = dyn_cast_or_null<NamespaceDecl>(NS->getParent());
+    if (!NS || !NS->getIdentifier() || NS->getName() != "contracts")
+      return false;
+    const auto *StdNS = dyn_cast_or_null<NamespaceDecl>(NS->getParent());
+    while (StdNS && StdNS->isInline())
+      StdNS = dyn_cast_or_null<NamespaceDecl>(StdNS->getParent());
+    return StdNS && StdNS->isStdNamespace();
+  };
+
+  if (getLangOpts().Contracts && getLangOpts().CPlusPlus &&
+      Fn->hasExternalLinkage() && !Fn->isDeclarationForLinker() &&
+      isReplaceableContractHandler(D)) {
+    constexpr StringRef SymName = "__handle_contract_violation";
+    llvm::GlobalValue *Existing = getModule().getNamedValue(SymName);
+    if (!Existing || Existing->isDeclaration()) {
+      unsigned AS = Fn->getAddressSpace();
+      llvm::GlobalValue *Emitted = nullptr;
+      if (getTriple().isOSBinFormatELF()) {
+        auto *GA = llvm::GlobalAlias::create(
+            Fn->getValueType(), AS, llvm::GlobalValue::ExternalLinkage, "", Fn,
+            &getModule());
+        GA->setVisibility(llvm::GlobalValue::DefaultVisibility);
+        if (Existing) {
+          GA->takeName(Existing);
+          Existing->replaceAllUsesWith(GA);
+          Existing->eraseFromParent();
+        } else {
+          GA->setName(SymName);
+        }
+        Emitted = GA;
+      } else {
+        // Mach-O lacks ELF-style symbol aliases and requires a strong
+        // default-visibility tail-call thunk to override the runtime's weak
+        // default definition.  Use the same portable thunk on non-ELF targets.
+        llvm::FunctionType *ThunkTy =
+            llvm::FunctionType::get(VoidTy, {VoidPtrTy}, /*isVarArg=*/false);
+        llvm::Function *Thunk = llvm::Function::Create(
+            ThunkTy, llvm::GlobalValue::ExternalLinkage, AS, "", &getModule());
+        Thunk->setVisibility(llvm::GlobalValue::DefaultVisibility);
+        if (Existing) {
+          Thunk->takeName(Existing);
+          Existing->replaceAllUsesWith(Thunk);
+          Existing->eraseFromParent();
+        } else {
+          Thunk->setName(SymName);
+        }
+        llvm::BasicBlock *BB =
+            llvm::BasicBlock::Create(getLLVMContext(), "entry", Thunk);
+        llvm::IRBuilder<> B(BB);
+        llvm::CallInst *CI = B.CreateCall(Fn, {Thunk->getArg(0)});
+        CI->setCallingConv(Fn->getCallingConv());
+        CI->setTailCallKind(llvm::CallInst::TCK_Tail);
+        B.CreateRetVoid();
+        Emitted = Thunk;
+      }
+      addUsedGlobal(Emitted);
+    }
   }
 
 }

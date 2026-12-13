@@ -1255,9 +1255,10 @@ void CodeGenFunction::ExitCXXTryStmtWithCatchIR(
   RunCleanupsScope CatchCleanupScope(*this);
 
   // Set up the catch (begin-catch, end-catch cleanup, funclet pad), then emit
-  // the handler body as direct IR instead of via EmitStmt.
+  // the handler body as direct IR instead of via EmitStmt.  The synthetic
+  // try/catch AST nodes were never visited by PGO region counter assignment,
+  // so do not call incrementProfileCounter on them.
   CGM.getCXXABI().emitBeginCatch(*this, S.getHandler(0));
-  incrementProfileCounter(S.getHandler(0));
   EmitCatchBody();
 
   // Fall out through the catch cleanups.
@@ -1268,7 +1269,6 @@ void CodeGenFunction::ExitCXXTryStmtWithCatchIR(
     Builder.CreateBr(ContBB);
 
   EmitBlock(ContBB);
-  incrementProfileCounter(&S);
 }
 
 namespace {
