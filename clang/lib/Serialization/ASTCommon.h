@@ -39,12 +39,14 @@ enum class DeclUpdateKind {
   StaticLocalNumber,
   DeclMarkedOpenMPThreadPrivate,
   DeclMarkedOpenMPAllocate,
+  DeclMarkedOpenMPIndirectCall,
   DeclMarkedOpenMPDeclareTarget,
   DeclExported,
   AddedAttrToRecord,
   CXXResolvedDtorGlobDelete,
   CXXResolvedDtorArrayDelete,
-  CXXResolvedDtorGlobArrayDelete
+  CXXResolvedDtorGlobArrayDelete,
+  ContractSpecifierManglingIndex
 };
 
 TypeIdx TypeIdxFromBuiltin(const BuiltinType *BT);

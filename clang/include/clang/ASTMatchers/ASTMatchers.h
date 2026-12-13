@@ -74,13 +74,13 @@
 #include "clang/ASTMatchers/ASTMatchersMacros.h"
 #include "clang/ASTMatchers/LowLevelHelpers.h"
 #include "clang/Basic/AttrKinds.h"
+#include "clang/Basic/BuiltinTraits.h"
 #include "clang/Basic/ExceptionSpecificationType.h"
 #include "clang/Basic/FileManager.h"
 #include "clang/Basic/IdentifierTable.h"
 #include "clang/Basic/LLVM.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/Basic/Specifiers.h"
-#include "clang/Basic/TypeTraits.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
@@ -95,6 +95,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -773,10 +774,31 @@ AST_MATCHER_P(ClassTemplateSpecializationDecl, hasSpecializedTemplate,
 
 /// Matches an entity that has been implicitly added by the compiler (e.g.
 /// implicit default/copy constructors).
+///
+/// For example, given:
+/// \code
+///   int i, j;
+///   auto l = [&, j]() { return i; };
+/// \endcode
+/// lambdaCapture(isImplicit())
+///   matches the capture of i but not of j.
+/// Given:
+/// \code
+///   struct Outer {
+///     struct Inner {} inner;
+///   } outer = {};
+/// \endcode
+/// initListExpr(isImplicit())
+///   matches the implicitly added Inner initializer inside InitListExpr node
+///   for the explicit initializer of Outer.
 AST_POLYMORPHIC_MATCHER(isImplicit,
                         AST_POLYMORPHIC_SUPPORTED_TYPES(Decl, Attr,
-                                                        LambdaCapture)) {
-  return Node.isImplicit();
+                                                        LambdaCapture,
+                                                        InitListExpr)) {
+  if constexpr (std::is_same_v<NodeType, InitListExpr>)
+    return !Node.isExplicit();
+  else
+    return Node.isImplicit();
 }
 
 /// Matches templateSpecializationTypes, class template specializations,
@@ -2884,6 +2906,154 @@ extern const internal::VariadicDynCastAllOfMatcher<Stmt, PredefinedExpr>
 /// \endcode
 extern const internal::VariadicDynCastAllOfMatcher<Stmt, DesignatedInitExpr>
     designatedInitExpr;
+
+/// Matches C++ contract statements.
+///
+/// Example matches pre(x), post(x), and contract_assert(x)
+/// \code
+///   void f(int x) pre(x) post(x) { contract_assert(x); }
+/// \endcode
+extern const internal::VariadicDynCastAllOfMatcher<Stmt, ContractStmt>
+    contractStmt;
+
+/// Matches the contract specifier sequence of a function declaration.
+///
+/// Example matches the declaration holding pre(x) and post(x), but not
+/// contract_assert(x)
+/// \code
+///   void f(int x) pre(x) post(x) { contract_assert(x); }
+/// \endcode
+extern const internal::VariadicDynCastAllOfMatcher<Decl, ContractSpecifierDecl>
+    contractSpecifierDecl;
+
+/// Matches the contract specifier sequence on a function declaration.
+///
+/// For example, given the code-
+/// \code
+///   void f(int x) pre(x) post(x) { contract_assert(x); }
+/// \endcode
+/// functionDecl(hasContractSpecifier()))
+///   matches the function declaration of 'f'.
+AST_MATCHER_P(FunctionDecl, hasContractSpecifier,
+              internal::Matcher<ContractSpecifierDecl>, InnerMatcher) {
+  if (const auto *RetValue = Node.getContracts())
+    return InnerMatcher.matches(*RetValue, Finder, Builder);
+  return false;
+}
+
+/// Matches a contract specifier sequence any of whose contracts matches.
+///
+/// Given
+/// \code
+///   int foo(int x) post(r : r) { return x; }
+/// \endcode
+/// functionDecl(hasContractSpecifier(hasAnyContract(hasResultName(hasName("r")))))
+///   matches \code post(r : r) \endcode
+AST_MATCHER_P(ContractSpecifierDecl, hasAnyContract,
+              internal::Matcher<ContractStmt>, InnerMatcher) {
+  return matchesFirstInPointerRange(InnerMatcher, Node.contracts().begin(),
+                                    Node.contracts().end(), Finder,
+                                    Builder) != Node.contracts().end();
+}
+
+/// Matches a postcondition whose result name matches.
+///
+/// Given
+/// \code
+///   int foo(int x) post(r : r) { return x; }
+/// \endcode
+/// contractStmt(hasResultName(hasName("r")))
+///   matches \code post(r : r) \endcode
+AST_MATCHER_P(ContractStmt, hasResultName,
+              internal::Matcher<ContractResultBindingDecl>, InnerMatcher) {
+  if (const auto *RetValue = Node.getResultName())
+    return InnerMatcher.matches(*RetValue, Finder, Builder);
+  return false;
+}
+
+/// Matches each contract in a contract specifier sequence that matches. This
+/// matcher may produce multiple matches.
+///
+/// Given
+/// \code
+///  int f(int x) pre(x) post(x) post(r: r) { contract_assert(x); return x; }
+/// \endcode
+/// functionDecl(hasContractSpecifier(forEachContract(isPostcondition().bind("post"))))
+///   matches 'post(x)' and 'post(r: r)'
+///
+AST_MATCHER_P(ContractSpecifierDecl, forEachContract,
+              internal::Matcher<ContractStmt>, InnerMatcher) {
+  BoundNodesTreeBuilder Result;
+  bool Matched = false;
+  for (const auto *Contract : Node.contracts()) {
+    BoundNodesTreeBuilder ContractBuilder(*Builder);
+    const bool ContractMatched =
+        InnerMatcher.matches(*Contract, Finder, &ContractBuilder);
+    if (ContractMatched) {
+      Matched = true;
+      Result.addMatch(ContractBuilder);
+    }
+  }
+  *Builder = std::move(Result);
+  return Matched;
+}
+
+/// Matches a contract precondition.
+///
+/// Example matches pre(x) but not post(x) or contract_assert(x) (matcher =
+/// contractStmt(isPrecondition()))
+/// \code
+/// auto f = [x=3] () pre(x) post(x) { contract_assert(x); return x; };
+/// \endcode
+AST_MATCHER(ContractStmt, isPrecondition) {
+  return Node.getContractKind() == ContractKind::Pre;
+}
+
+/// Matches a contract postcondition.
+///
+/// Example matches post(x) but not pre(x) or contract_assert(x) (matcher =
+/// contractStmt(isPostcondition()))
+/// \code
+/// auto f = [x=3] () pre(x) post(x) { contract_assert(x); return x; };
+/// \endcode
+AST_MATCHER(ContractStmt, isPostcondition) {
+  return Node.getContractKind() == ContractKind::Post;
+}
+
+/// Matches a contract assertion statement.
+///
+/// Example matches contract_assert(x) but not pre(x) or post(x) (matcher =
+/// contractStmt(isContractAssert()))
+/// \code
+/// int f(int x) pre(x) post(x) { contract_assert(x); }
+/// \endcode
+AST_MATCHER(ContractStmt, isContractAssert) {
+  return Node.getContractKind() == ContractKind::Assert;
+}
+
+/// Matches a function declaration that contains either pre or post conditions.
+/// It does not match functions whose bodies contain `contract_assert` statements.
+///
+/// Example matches 'f' but not 'g' (matcher =
+/// functionDecl(hasFunctionContracts()))
+///
+/// \code
+///   void f(int x) pre(x) post(x) { }
+///   void g(int x) { contract_assert(x); }
+/// \endcode
+AST_MATCHER(FunctionDecl, hasFunctionContracts) {
+  return Node.getContracts() != nullptr;
+}
+
+/// Matches C++ result name declaration inside a post condition.
+///
+/// Example matches \c r in \c post(r : x)
+/// \code
+///   int f(int x) post(r : x);
+/// \endcode
+extern const internal::VariadicDynCastAllOfMatcher<Decl,
+                                                   ContractResultBindingDecl>
+    contractResultBindingDecl;
 
 /// Matches designated initializer expressions that contain
 /// a specific number of designators.
@@ -5691,17 +5861,17 @@ AST_POLYMORPHIC_MATCHER_P(hasInitStatement,
 }
 
 /// Matches the condition expression of an if statement, for loop, while loop,
-/// do-while loop, switch statement or conditional operator.
+/// do-while loop, switch statement, conditional operator, or contract.
 ///
 /// Example matches true (matcher = hasCondition(cxxBoolLiteral(equals(true))))
 /// \code
 ///   if (true) {}
 /// \endcode
-AST_POLYMORPHIC_MATCHER_P(
-    hasCondition,
-    AST_POLYMORPHIC_SUPPORTED_TYPES(IfStmt, ForStmt, WhileStmt, DoStmt,
-                                    SwitchStmt, AbstractConditionalOperator),
-    internal::Matcher<Expr>, InnerMatcher) {
+AST_POLYMORPHIC_MATCHER_P(hasCondition,
+                          AST_POLYMORPHIC_SUPPORTED_TYPES(
+                              IfStmt, ForStmt, WhileStmt, DoStmt, SwitchStmt,
+                              AbstractConditionalOperator, ContractStmt),
+                          internal::Matcher<Expr>, InnerMatcher) {
   const Expr *const Condition = Node.getCond();
   return (Condition != nullptr &&
           InnerMatcher.matches(*Condition, Finder, Builder));
@@ -7043,9 +7213,9 @@ extern const internal::VariadicDynCastAllOfMatcher<
     templateSpecializationTypeLoc;
 
 /// Matches template specialization `TypeLoc`s, class template specializations,
-/// variable template specializations, and function template specializations
-/// that have at least one `TemplateArgumentLoc` matching the given
-/// `InnerMatcher`.
+/// variable template specializations, unresolved overloads, and function
+/// template specializations that have at least one `TemplateArgumentLoc`
+/// matching the given `InnerMatcher`.
 ///
 /// Given
 /// \code
@@ -7059,7 +7229,8 @@ AST_POLYMORPHIC_MATCHER_P(
     hasAnyTemplateArgumentLoc,
     AST_POLYMORPHIC_SUPPORTED_TYPES(ClassTemplateSpecializationDecl,
                                     VarTemplateSpecializationDecl, FunctionDecl,
-                                    DeclRefExpr, TemplateSpecializationTypeLoc),
+                                    DeclRefExpr, TemplateSpecializationTypeLoc,
+                                    OverloadExpr),
     internal::Matcher<TemplateArgumentLoc>, InnerMatcher) {
   auto Args = internal::getTemplateArgsWritten(Node);
   return matchesFirstInRange(InnerMatcher, Args.begin(), Args.end(), Finder,
@@ -7068,8 +7239,9 @@ AST_POLYMORPHIC_MATCHER_P(
 }
 
 /// Matches template specialization `TypeLoc`s, class template specializations,
-/// variable template specializations, and function template specializations
-/// where the n'th `TemplateArgumentLoc` matches the given `InnerMatcher`.
+/// variable template specializations, unresolved overloads, and function
+/// template specializations where the n'th `TemplateArgumentLoc` matches the
+/// given `InnerMatcher`.
 ///
 /// Given
 /// \code
@@ -7084,11 +7256,35 @@ AST_POLYMORPHIC_MATCHER_P2(
     hasTemplateArgumentLoc,
     AST_POLYMORPHIC_SUPPORTED_TYPES(ClassTemplateSpecializationDecl,
                                     VarTemplateSpecializationDecl, FunctionDecl,
-                                    DeclRefExpr, TemplateSpecializationTypeLoc),
+                                    DeclRefExpr, TemplateSpecializationTypeLoc,
+                                    OverloadExpr),
     unsigned, Index, internal::Matcher<TemplateArgumentLoc>, InnerMatcher) {
   auto Args = internal::getTemplateArgsWritten(Node);
   return Index < Args.size() &&
          InnerMatcher.matches(Args[Index], Finder, Builder);
+}
+
+/// Matches template specialization `TypeLoc`s, class template specializations,
+/// variable template specializations, unresolved overloads, and function
+/// template specializations that have exactly `MatchCount` number of
+/// `TemplateArgumentLoc`s.
+///
+/// Given
+/// \code
+///   template<typename T> class A {};
+///   A<int> a;
+/// \endcode
+/// varDecl(hasTypeLoc(templateSpecializationTypeLoc(templateArgumentLocCountIs(1))))
+///   matches `A<int> a`.
+AST_POLYMORPHIC_MATCHER_P(
+    templateArgumentLocCountIs,
+    AST_POLYMORPHIC_SUPPORTED_TYPES(ClassTemplateSpecializationDecl,
+                                    VarTemplateSpecializationDecl, FunctionDecl,
+                                    DeclRefExpr, TemplateSpecializationTypeLoc,
+                                    OverloadExpr),
+    unsigned, MatchCount) {
+  unsigned Count = internal::getNumTemplateArgsWritten(Node);
+  return Count == MatchCount;
 }
 
 /// Matches type \c bool.
@@ -8319,9 +8515,9 @@ extern const internal::VariadicDynCastAllOfMatcher<Stmt, CUDAKernelCallExpr>
 ///   matches the initializer for v1, v2, v3, cp, and ip. Does not match the
 ///   initializer for i.
 AST_MATCHER_FUNCTION(internal::Matcher<Expr>, nullPointerConstant) {
-  return anyOf(
-      gnuNullExpr(), cxxNullPtrLiteralExpr(),
-      integerLiteral(equals(0), hasParent(expr(hasType(pointerType())))));
+  return anyOf(gnuNullExpr(), cxxNullPtrLiteralExpr(),
+               integerLiteral(equals(0), hasParent(castExpr(
+                                             hasCastKind(CK_NullToPointer)))));
 }
 
 /// Matches the DecompositionDecl the binding belongs to.
@@ -8604,8 +8800,8 @@ AST_MATCHER_P(CXXNewExpr, hasAnyPlacementArg, internal::Matcher<Expr>,
 /// cxxNewExpr(hasArraySize(integerLiteral(equals(10))))
 ///   matches the expression 'new MyClass[10]'.
 AST_MATCHER_P(CXXNewExpr, hasArraySize, internal::Matcher<Expr>, InnerMatcher) {
-  return Node.isArray() && *Node.getArraySize() &&
-         InnerMatcher.matches(**Node.getArraySize(), Finder, Builder);
+  const std::optional<const Expr *> ArraySize = Node.getArraySize();
+  return ArraySize && InnerMatcher.matches(**ArraySize, Finder, Builder);
 }
 
 /// Matches a class declaration that is defined.
@@ -8781,6 +8977,26 @@ extern const internal::VariadicDynCastAllOfMatcher<Stmt,
                                                    OMPTargetUpdateDirective>
     ompTargetUpdateDirective;
 
+/// Matches any ``#pragma omp split`` executable directive.
+///
+/// Given
+///
+/// \code
+///   #pragma omp split counts(2, omp_fill)
+///   for (int i = 0; i < n; ++i) {}
+/// \endcode
+///
+/// ``ompSplitDirective()`` matches the split directive.
+extern const internal::VariadicDynCastAllOfMatcher<Stmt, OMPSplitDirective>
+    ompSplitDirective;
+
+/// Matches OpenMP ``counts`` clause used by ``#pragma omp split``.
+///
+/// Given ``#pragma omp split counts(1, 2, omp_fill)``, ``ompCountsClause()``
+/// matches the ``counts`` clause node.
+extern const internal::VariadicDynCastAllOfMatcher<OMPClause, OMPCountsClause>
+    ompCountsClause;
+
 /// Matches OpenMP ``default`` clause.
 ///
 /// Given
@@ -8891,7 +9107,7 @@ AST_MATCHER_P(OMPExecutableDirective, isAllowedToContainClauseKind,
               OpenMPClauseKind, CKind) {
   return llvm::omp::isAllowedClauseForDirective(
       Node.getDirectiveKind(), CKind,
-      Finder->getASTContext().getLangOpts().OpenMP);
+      Finder->getASTContext().getLangOpts().getOpenMPVersion());
 }
 
 /// Matches OpenMP ``from`` clause.

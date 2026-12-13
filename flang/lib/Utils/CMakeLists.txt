@@ -11,12 +11,15 @@ add_flang_library(FortranUtils
 
   DEPENDS
   FIRDialect
+  FIRDialectSupport
   FIRBuilder
   HLFIRDialect
 
   LINK_LIBS
   FIRDialect
+  FIRDialectSupport
   FIRBuilder
+  FIRSupport
   FortranEvaluate
   FortranSupport
   HLFIRDialect

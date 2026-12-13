@@ -241,7 +241,8 @@ void JSONNodeDumper::Visit(const APValue &Value, QualType Ty) {
 
 void JSONNodeDumper::Visit(const ConceptReference *CR) {
   JOS.attribute("kind", "ConceptReference");
-  JOS.attribute("id", createPointerRepresentation(CR->getNamedConcept()));
+  JOS.attribute("id", createPointerRepresentation(
+                          CR->getNamedConcept().getAsTemplateDecl()));
   if (const auto *Args = CR->getTemplateArgsAsWritten()) {
     JOS.attributeArray("templateArgsAsWritten", [Args, this] {
       for (const TemplateArgumentLoc &TAL : Args->arguments())
@@ -749,14 +750,14 @@ void JSONNodeDumper::VisitVectorType(const VectorType *VT) {
   case VectorKind::SveFixedLengthPredicate:
     JOS.attribute("vectorKind", "fixed-length sve predicate vector");
     break;
-  case VectorKind::RVVFixedLengthData:
-    JOS.attribute("vectorKind", "fixed-length rvv data vector");
-    break;
-  case VectorKind::RVVFixedLengthMask:
-  case VectorKind::RVVFixedLengthMask_1:
-  case VectorKind::RVVFixedLengthMask_2:
-  case VectorKind::RVVFixedLengthMask_4:
-    JOS.attribute("vectorKind", "fixed-length rvv mask vector");
+  default:
+    assert(isRVVFixedLengthVectorKind(VT->getVectorKind()) &&
+           "unexpected vector kind");
+    JOS.attribute("vectorKind",
+                  (isRVVFixedLengthMaskVectorKind(VT->getVectorKind())
+                       ? "fixed-length rvv mask vector ratio "
+                       : "fixed-length rvv data vector lmul ") +
+                      getRVVFixedLengthString(VT->getVectorKind()).str());
     break;
   }
 }
@@ -771,7 +772,7 @@ void JSONNodeDumper::VisitUnaryTransformType(const UnaryTransformType *UTT) {
   case UnaryTransformType::Enum:                                               \
     JOS.attribute("transformKind", #Trait);                                    \
     break;
-#include "clang/Basic/TransformTypeTraits.def"
+#include "clang/Basic/BuiltinTraits.inc"
   }
 }
 
@@ -967,6 +968,18 @@ void JSONNodeDumper::VisitVarDecl(const VarDecl *VD) {
                   createPointerRepresentation(Instance));
 }
 
+void JSONNodeDumper::VisitContractResultBindingDecl(
+    const ContractResultBindingDecl *D) {
+  VisitNamedDecl(D);
+  JOS.attribute("type", createQualType(D->getType()));
+}
+
+void JSONNodeDumper::VisitContractSpecifierDecl(
+    const ContractSpecifierDecl *D) {
+  JOS.attribute("numPreconditions", llvm::range_size(D->preconditions()));
+  JOS.attribute("numPostconditions", llvm::range_size(D->postconditions()));
+}
+
 void JSONNodeDumper::VisitFieldDecl(const FieldDecl *FD) {
   VisitNamedDecl(FD);
   JOS.attribute("type", createQualType(FD->getType()));
@@ -1119,9 +1132,49 @@ void JSONNodeDumper::VisitAccessSpecDecl(const AccessSpecDecl *ASD) {
   JOS.attribute("access", createAccessSpecifier(ASD->getAccess()));
 }
 
+void JSONNodeDumper::VisitExplicitInstantiationDecl(
+    const ExplicitInstantiationDecl *D) {
+  attributeOnlyIfTrue("isExternTemplate", D->isExternTemplate());
+  if (D->getSpecialization())
+    JOS.attribute("specializationDeclId",
+                  createPointerRepresentation(D->getSpecialization()));
+  switch (D->getTemplateSpecializationKind()) {
+  case TSK_Undeclared:
+    break;
+  case TSK_ImplicitInstantiation:
+    JOS.attribute("templateSpecializationKind", "implicit_instantiation");
+    break;
+  case TSK_ExplicitSpecialization:
+    JOS.attribute("templateSpecializationKind", "explicit_specialization");
+    break;
+  case TSK_ExplicitInstantiationDeclaration:
+    JOS.attribute("templateSpecializationKind",
+                  "explicit_instantiation_declaration");
+    break;
+  case TSK_ExplicitInstantiationDefinition:
+    JOS.attribute("templateSpecializationKind",
+                  "explicit_instantiation_definition");
+    break;
+  }
+}
+
 void JSONNodeDumper::VisitFriendDecl(const FriendDecl *FD) {
   if (const TypeSourceInfo *T = FD->getFriendType())
     JOS.attribute("type", createQualType(T->getType()));
+  attributeOnlyIfTrue("isPackExpansion", FD->isPackExpansion());
+}
+
+void JSONNodeDumper::VisitFriendTemplateDecl(const FriendTemplateDecl *FD) {
+  if (FD->getFriendKind() !=
+      FriendTemplateDecl::FriendTemplateEntityKind::Template) {
+    VisitFriendDecl(FD);
+    return;
+  }
+
+  llvm::SmallString<128> Str;
+  llvm::raw_svector_ostream OS(Str);
+  FD->getFriendTemplateName().print(OS, PrintPolicy);
+  JOS.attribute("templateName", Str);
   attributeOnlyIfTrue("isPackExpansion", FD->isPackExpansion());
 }
 
@@ -1694,6 +1747,15 @@ void JSONNodeDumper::VisitIfStmt(const IfStmt *IS) {
   attributeOnlyIfTrue("constevalIsNegated", IS->isNegatedConsteval());
 }
 
+void JSONNodeDumper::VisitContractStmt(const ContractStmt *S) {
+  JOS.attribute("contractKind", S->getContractKindString());
+  JOS.attribute("semantic", contractSemanticName(S->getSemantic(Ctx)));
+  attributeOnlyIfTrue("hasResultName", S->hasResultName());
+  // P4451: whether the assertion is terminating.
+  attributeOnlyIfTrue("isTerminating", S->isTerminating());
+  attributeOnlyIfTrue("isInvalid", S->isInvalid());
+}
+
 void JSONNodeDumper::VisitSwitchStmt(const SwitchStmt *SS) {
   attributeOnlyIfTrue("hasInit", SS->hasInitStorage());
   attributeOnlyIfTrue("hasVar", SS->hasVarStorage());
@@ -1709,7 +1771,7 @@ void JSONNodeDumper::VisitLabelStmt(const LabelStmt *LS) {
 }
 
 void JSONNodeDumper::VisitLoopControlStmt(const LoopControlStmt *LS) {
-  if (LS->hasLabelTarget())
+  if (LS->isNamed())
     JOS.attribute("targetLabelDeclId",
                   createPointerRepresentation(LS->getLabelDecl()));
 }

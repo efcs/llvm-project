@@ -18,8 +18,8 @@
 #include "clang/AST/DependenceFlags.h"
 #include "clang/AST/OperationKinds.h"
 #include "clang/AST/StmtIterator.h"
+#include "clang/Basic/BuiltinTraits.h"
 #include "clang/Basic/CapturedStmt.h"
-#include "clang/Basic/ExpressionTraits.h"
 #include "clang/Basic/IdentifierTable.h"
 #include "clang/Basic/LLVM.h"
 #include "clang/Basic/Lambda.h"
@@ -27,7 +27,6 @@
 #include "clang/Basic/OperatorKinds.h"
 #include "clang/Basic/SourceLocation.h"
 #include "clang/Basic/Specifiers.h"
-#include "clang/Basic/TypeTraits.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/BitmaskEnum.h"
@@ -76,6 +75,8 @@ enum class CXXNewInitializationStyle;
 enum class PredefinedIdentKind;
 enum class SourceLocIdentKind;
 enum class StringLiteralKind;
+enum class ContractKind;
+enum class ContractEvaluationSemantic;
 
 //===----------------------------------------------------------------------===//
 // AST classes for statements.
@@ -332,8 +333,7 @@ protected:
 
   class ExprBitfields {
     friend class ASTStmtReader; // deserialization
-    friend class AtomicExpr; // ctor
-    friend class BlockDeclRefExpr; // ctor
+    friend class AtomicExpr;    // ctor
     friend class CallExpr; // ctor
     friend class CXXConstructExpr; // ctor
     friend class CXXDependentScopeMemberExpr; // ctor
@@ -670,6 +670,7 @@ protected:
   };
 
   class InitListExprBitfields {
+    friend class ASTStmtReader;
     friend class InitListExpr;
 
     LLVM_PREFERRED_TYPE(ExprBitfields)
@@ -679,6 +680,9 @@ protected:
     /// designator in it. This is a temporary marker used by CodeGen.
     LLVM_PREFERRED_TYPE(bool)
     unsigned HadArrayRangeDesignator : 1;
+    // Whether this list is explicitly written in the source (with braces).
+    LLVM_PREFERRED_TYPE(bool)
+    unsigned IsExplicit : 1;
   };
 
   class ParenListExprBitfields {
@@ -785,6 +789,11 @@ protected:
     /// value of OverloadedOperatorKind.
     LLVM_PREFERRED_TYPE(OverloadedOperatorKind)
     unsigned OperatorKind : 6;
+
+    /// Whether this is a C++20 rewritten reversed operator, where the
+    /// arguments are in reversed source order.
+    LLVM_PREFERRED_TYPE(bool)
+    unsigned IsReversed : 1;
   };
 
   class CXXRewrittenBinaryOperatorBitfields {
@@ -897,6 +906,33 @@ protected:
     SourceLocation RParenLoc;
   };
 
+  class ContractStmtBitfields {
+    friend class ASTStmtReader;
+    friend class ASTStmtWriter;
+    friend class ContractStmt;
+
+    LLVM_PREFERRED_TYPE(StmtBitfields)
+    unsigned : NumStmtBits;
+
+    LLVM_PREFERRED_TYPE(bool)
+    unsigned HasResultName : 1;
+
+    LLVM_PREFERRED_TYPE(ContractKind)
+    unsigned ContractKind : 2;
+
+    // Whether evaluating the predicate can throw, as Sema::canThrow answers
+    // it when the contract is built (true until then).  CodeGen guards the
+    // predicate for an evaluation_exception violation only if it can.
+    LLVM_PREFERRED_TYPE(bool)
+    unsigned PredicateCanThrow : 1;
+
+    // P4451: whether the assertion has an assertion-control-specifier
+    // naming std::contracts::controls::enforced without P3400 (with P3400
+    // it is a label).
+    LLVM_PREFERRED_TYPE(bool)
+    unsigned IsTerminating : 1;
+  };
+
   class CXXNewExprBitfields {
     friend class ASTStmtReader;
     friend class ASTStmtWriter;
@@ -987,6 +1023,12 @@ protected:
 
     LLVM_PREFERRED_TYPE(bool)
     unsigned IsBooleanTypeTrait : 1;
+
+    LLVM_PREFERRED_TYPE(bool)
+    unsigned IsComparisonResult : 1;
+
+    LLVM_PREFERRED_TYPE(bool)
+    unsigned IsStringLiteral : 1;
 
     /// If this expression is a non value-dependent boolean trait,
     /// this indicates whether the trait evaluated true or false.
@@ -1272,6 +1314,14 @@ protected:
 
   //===--- Obj-C Expression bitfields classes ---===//
 
+  class ObjCObjectLiteralBitfields {
+    friend class ObjCObjectLiteral;
+
+    unsigned : NumExprBits;
+
+    unsigned IsExpressibleAsConstantInitializer : 1;
+  };
+
   class ObjCIndirectCopyRestoreExprBitfields {
     friend class ObjCIndirectCopyRestoreExpr;
 
@@ -1392,7 +1442,11 @@ protected:
     // C++ Coroutines expressions
     CoawaitExprBitfields CoawaitBits;
 
+    // C++ contracts
+    ContractStmtBitfields ContractStmtBits;
+
     // Obj-C Expressions
+    ObjCObjectLiteralBitfields ObjCObjectLiteralBits;
     ObjCIndirectCopyRestoreExprBitfields ObjCIndirectCopyRestoreExprBits;
 
     // Clang Extensions
@@ -3076,10 +3130,10 @@ public:
 
   SourceLocation getBeginLoc() const { return getKwLoc(); }
   SourceLocation getEndLoc() const {
-    return hasLabelTarget() ? getLabelLoc() : getKwLoc();
+    return isNamed() ? getLabelLoc() : getKwLoc();
   }
 
-  bool hasLabelTarget() const { return TargetLabel != nullptr; }
+  bool isNamed() const { return TargetLabel != nullptr; }
 
   SourceLocation getLabelLoc() const { return LabelLoc; }
   void setLabelLoc(SourceLocation L) { LabelLoc = L; }
@@ -3089,7 +3143,9 @@ public:
   void setLabelDecl(LabelDecl *S) { TargetLabel = S; }
 
   /// If this is a named break/continue, get the loop or switch statement
-  /// that this targets.
+  /// that this targets. May return null if the target LabelStmt has not
+  /// yet been created. Asserts if this is an unnamed break/continue.
+  /// \pre `isNamed()`
   const Stmt *getNamedLoopOrSwitch() const;
 
   // Iterators

@@ -16,6 +16,11 @@ def note_constexpr_invalid_cast : Note<
   "of a reinterpret_cast}1}|%CastFrom{cast from %1}}0"
   " is not allowed in a constant expression"
   "%select{| in C++ standards before C++20||}0">;
+def note_constexpr_invalid_cast_ptrtoint : Note<
+  "%select{reinterpret_cast||"
+  "%select{this conversion|cast that performs the conversions of a reinterpret_cast}1|"
+  "}0 is not allowed in a constant expression">;
+def note_constexpr_has_lvalue : Note<"converting the address of an object to an integer is not allowed">;
 def note_constexpr_invalid_void_star_cast : Note<
   "cast from %0 is not allowed in a constant expression "
   "%select{in C++ standards before C++2c|because the pointed object "
@@ -24,6 +29,10 @@ def note_constexpr_invalid_downcast : Note<
   "cannot cast object of dynamic type %0 to type %1">;
 def note_constexpr_overflow : Note<
   "value %0 is outside the range of representable values of type %1">;
+def note_constexpr_builtin_arg_out_of_range : Note<
+  "argument value %0 is outside the valid range [%1, %2]">;
+def note_constexpr_offsetof_overflow : Note<
+  "overflow in offsetof">;
 def note_constexpr_negative_shift : Note<"negative shift count %0">;
 def note_constexpr_large_shift : Note<
   "shift count %0 >= width of type %1 (%2 bit%s2)">;
@@ -32,6 +41,9 @@ def note_constexpr_lshift_discards : Note<"signed left shift discards bits">;
 def note_constexpr_invalid_function : Note<
   "%select{non-constexpr|undefined}0 %select{function|constructor}1 %2 cannot "
   "be used in a constant expression">;
+def note_constexpr_bpf_preserve_ai_enumerator : Note<
+  "enumerator %0 is not a constant expression since %1 has the "
+  "'preserve_access_index' attribute">;
 def note_constexpr_invalid_inhctor : Note<
   "constructor inherited from base class %0 cannot be used in a "
   "constant expression; derived class cannot be implicitly initialized">;
@@ -134,7 +146,8 @@ def note_constexpr_past_end : Note<
 def note_constexpr_past_end_subobject : Note<
   "cannot %select{access base class of|access derived class of|access field of|"
   "access array element of|ERROR|"
-  "access real component of|access imaginary component of}0 "
+  "access real component of|access imaginary component of|"
+  "access vector element of}0 "
   "pointer past the end of object">;
 def note_non_null_attribute_failed : Note<
   "null passed to a callee that requires a non-null argument">;
@@ -142,7 +155,7 @@ def note_constexpr_null_subobject : Note<
   "cannot %select{access base class of|access derived class of|access field of|"
   "access array element of|perform pointer arithmetic on|"
   "access real component of|"
-  "access imaginary component of}0 null pointer">;
+  "access imaginary component of|access vector element of}0 null pointer">;
 def note_constexpr_null_callee
     : Note<"%0 evaluates to a null function pointer">;
 def note_constexpr_function_param_value_unknown : Note<
@@ -168,7 +181,7 @@ def note_constexpr_depth_limit_exceeded : Note<
 def note_constexpr_call_limit_exceeded : Note<
   "constexpr evaluation hit maximum call limit">;
 def note_constexpr_step_limit_exceeded : Note<
-  "constexpr evaluation hit maximum step limit; possible infinite loop?">;
+  "constexpr evaluation hit maximum step limit of %0; possible infinite loop?">;
 def note_constexpr_heap_alloc_limit_exceeded : Note<
   "constexpr evaluation hit maximum heap allocation limit">;
 def note_constexpr_this : Note<
@@ -178,14 +191,15 @@ def access_kind
     : TextSubstitution<
           "%select{read of|read of|assignment to|increment of|decrement of|"
           "member call on|dynamic_cast of|typeid applied to|construction of|"
-          "destruction of|read of|read of}0">;
+          "destruction of|read of|read of|conversion to a virtual base of}0">;
 def access_kind_subobject : TextSubstitution<
   "%select{read of|read of|assignment to|increment of|decrement of|"
   "member call on|dynamic_cast of|typeid applied to|"
-  "construction of subobject of|destruction of|read of}0">;
+  "construction of subobject of|destruction of|read of|read of|"
+  "conversion to a virtual base of}0">;
 def access_kind_volatile : TextSubstitution<
   "%select{read of|read of|assignment to|increment of|decrement of|"
-  "<ERROR>|<ERROR>|<ERROR>|<ERROR>|<ERROR>|<ERROR>}0">;
+  "<ERROR>|<ERROR>|<ERROR>|<ERROR>|<ERROR>|<ERROR>|<ERROR>|<ERROR>}0">;
 def note_constexpr_access_uninit : Note<
   "%sub{access_kind_subobject}0 "
   "%select{object outside its lifetime|uninitialized object}1 "
@@ -215,6 +229,9 @@ def note_constexpr_ltor_non_integral : Note<
   "is not allowed in a constant expression">;
 def note_constexpr_ltor_non_constexpr : Note<
   "read of non-constexpr variable %0 is not allowed in a constant expression">;
+def note_constexpr_ltor_for_range_var : Note<
+  "read of implicit variable %0 of range-based 'for' loop is not allowed in a "
+  "constant expression">;
 def note_constexpr_ltor_incomplete_type : Note<
   "read of incomplete type %0 is not allowed in a constant expression">;
 def note_constexpr_access_null : Note<
@@ -272,6 +289,9 @@ def note_constexpr_alignment_compute : Note<
   "cannot constant evaluate whether run-time alignment is at least %0">;
 def note_constexpr_alignment_adjust : Note<
   "cannot constant evaluate the result of adjusting alignment to %0">;
+def note_constexpr_load8_unaligned : Note<
+  "%0 requires a pointer aligned to %1 %plural{1:byte|:bytes}1, but the "
+  "given pointer is only aligned to %2 %plural{1:byte|:bytes}2">;
 def note_constexpr_destroy_out_of_lifetime : Note<
   "destroying object '%0' whose lifetime has already ended">;
 def note_constexpr_unsupported_destruction : Note<
@@ -353,8 +373,9 @@ def note_constexpr_new_negative : Note<
 def note_constexpr_new_too_large : Note<
   "cannot allocate array; evaluated array bound %0 is too large">;
 def note_constexpr_new_exceeds_limits : Note<
-  "cannot allocate array; evaluated array bound %0 exceeds the limit (%1); "
-  "use '-fconstexpr-steps' to increase this limit">;
+  "cannot allocate array; evaluated array bound %0 exceeds the limit (%1)">;
+def note_constexpr_steps : Note<
+  "use -fconstexpr-steps= to increase this limit (=0 will remove the limit)">;
 def note_constexpr_new_too_small : Note<
   "cannot allocate array; evaluated array bound %0 is too small to hold "
   "%1 explicitly initialized elements">;
@@ -404,10 +425,8 @@ def note_constexpr_infer_alloc_token_type_inference_failed : Note<
   "could not infer allocation type for __builtin_infer_alloc_token">;
 def note_constexpr_infer_alloc_token_no_metadata : Note<
   "could not get token metadata for inferred type">;
-def note_constexpr_infer_alloc_token_stateful_mode : Note<
-  "stateful alloc token mode not supported in constexpr">;
-def err_experimental_clang_interp_failed : Error<
-  "the experimental clang interpreter failed to evaluate an expression">;
+def note_constexpr_infer_alloc_token_unsupported_mode
+    : Note<"alloc token mode not supported in constexpr">;
 
 def warn_attribute_needs_aggregate : Warning<
   "%0 attribute is ignored in non-aggregate type %1">,
@@ -429,12 +448,6 @@ def note_constexpr_unscoped_enum_out_of_range : Note<
   "integer value %0 is outside the valid range of values [%1, %2] for the "
   "enumeration type %3">;
 
-// This is a temporary diagnostic, and shall be removed once our
-// implementation is complete, and like the preceding constexpr notes belongs
-// in Sema.
-def note_unimplemented_constexpr_lambda_feature_ast : Note<
-    "unimplemented constexpr lambda feature: %0 (coming soon!)">;
-
 def warn_is_constant_evaluated_always_true_constexpr : Warning<
   "'%0' will always evaluate to 'true' in a manifestly constant-evaluated expression">,
   InGroup<DiagGroup<"constant-evaluated">>;
@@ -444,6 +457,10 @@ def err_invalid_is_within_lifetime : Note<
   "%select{a null pointer|a one-past-the-end pointer|"
   "a pointer to an object whose lifetime has not yet begun}1"
 >;
+
+def note_break_continue_label_outside_context : Note<
+  "cannot %select{break|continue}0 to a label outside "
+  "the current evaluation context">;
 
 // inline asm related.
 let CategoryName = "Inline Assembly Issue" in {
@@ -603,6 +620,8 @@ def warn_odr_objc_synthesize_ivar_inconsistent : Warning<
   InGroup<ODR>;
 def note_odr_objc_synthesize_ivar_here : Note<
   "property is synthesized to ivar %0 here">;
+def err_unsupported_objc_primitive_encoding
+    : Error<"cannot yet @encode type %0">;
 
 // Importing C++ ASTs
 def note_odr_friend : Note<"friend declared here">;
@@ -752,6 +771,8 @@ def err_module_odr_violation_record : Error<
     "with %select{no body|body}6|"
   "%select{method %5|constructor|destructor}4 "
     "with body|"
+  "%select{method %5|constructor|destructor}4 "
+    "with function contract specifiers|"
   "friend %select{class|function}4|"
   "friend %4|"
   "friend function %4|"
@@ -803,6 +824,8 @@ def note_module_odr_violation_record : Note<"but in '%0' found "
     "with %select{no body|body}4|"
   "%select{method %3|constructor|destructor}2 "
     "with different body|"
+  "%select{method %3|constructor|destructor}2 "
+    "with different function contract specifiers|"
   "friend %select{class|function}2|"
   "friend %2|"
   "friend function %2|"
@@ -886,7 +909,8 @@ def err_module_odr_violation_function : Error<
   "%ordinal4 parameter with type %5%select{| decayed from %7}6|"
   "%ordinal4 parameter with%select{out|}5 a default argument|"
   "%ordinal4 parameter with a default argument|"
-  "function body"
+  "function body|"
+  "function contract specifiers"
   "}3">;
 
 def note_module_odr_violation_function : Note<"but in '%0' found "
@@ -896,7 +920,8 @@ def note_module_odr_violation_function : Note<"but in '%0' found "
   "%ordinal2 parameter with type %3%select{| decayed from %5}4|"
   "%ordinal2 parameter with%select{out|}3 a default argument|"
   "%ordinal2 parameter with a different default argument|"
-  "a different body"
+  "a different body|"
+  "different function contract specifiers"
   "}1">;
 
 def err_module_odr_violation_enum : Error<
@@ -1036,9 +1061,49 @@ def warn_npot_ms_struct : Warning<
   "ms_struct may not produce Microsoft-compatible layouts with fundamental "
   "data types with sizes that aren't a power of two">,
   DefaultError, InGroup<IncompatibleMSStruct>;
+def warn_relaxed_constant_fold_cast : Extension<
+  "folding constant expression involving "
+  "cast that performs the conversions of a reinterpret_cast "
+  "is a Microsoft extension">,
+  InGroup<MicrosoftRelaxedConstantFold>;
+def warn_relaxed_constant_fold_null : Extension<
+  "folding constant expression that takes field address of null pointer "
+  "is a Microsoft extension">,
+  InGroup<MicrosoftRelaxedConstantFold>;
 
 def err_itanium_layout_unimplemented : Error<
   "Itanium-compatible layout for the Microsoft C++ ABI is not yet supported">;
+
+// Unsupported features in name mangling
+def err_unsupported_itanium_mangling : Error<
+    "cannot yet mangle "
+    "%enum_select<UnsupportedItaniumManglingKind>"
+    "{%FixedPointLiteral{fixed point literal}"
+    "|%DependentNeonVector{dependent neon vector type}"
+    "|%DependentFixedLengthSVEVector{dependent fixed-length SVE vector "
+    "type}"
+    "|%DependentFixedLengthRVVVectorType{dependent fixed-length RVV "
+    "vector type}"
+    "|%TernaryWithOmittedMiddleOperand{?: operator with omitted middle "
+    "operand}"
+    "|%OpenACCAsteriskSizeExpr{OpenACC Asterisk Size expression}"
+    "|%UnnamedUnionNTTP{unnamed union non-type template parameter}"
+    "|%RequiresExprWithSubstitutionFailure{requires-expression "
+    "containing a substitution failure}"
+    "|%PackIndexTemplateName{pack indexing template name}"
+    "}0">;
+
+def err_unsupported_itanium_expr_mangling : Error<
+    "cannot yet mangle %0 expression">;
+
+def err_ms_mangle_number_overflow : Error<
+    "mangling number exceeds limit (65535)">;
+def err_ms_mangle_unsupported_with_detail : Error<
+    "cannot mangle this %0 %1 yet">;
+def err_ms_mangle_unsupported : Error<"cannot mangle this %0 yet">;
+
+def err_unexpected_vftable_component : Error<
+    "unexpected vftable component type %0 for component number %1">;
 
 // -Wpadded-bitfield
 def warn_padded_struct_bitfield : Warning<
@@ -1074,4 +1139,13 @@ def warn_unpacked_field
 def warn_unaligned_access : Warning<
   "field %1 within %0 is less aligned than %2 and is usually due to %0 being "
   "packed, which can lead to unaligned accesses">, InGroup<UnalignedAccess>, DefaultIgnore;
+
+// Contracts in constant evaluation
+def err_constexpr_contract_failure : Error<
+  "contract failed during execution of constexpr function%select{|: %1}0">;
+def warn_constexpr_contract_failure : Warning<
+  "contract failed during execution of constexpr function%select{|: %1}0">,
+  InGroup<ContractViolation>;
+def note_constexpr_contract_failure : Note<
+  "contract failed during execution of constexpr function%select{|: %1}0">;
 }

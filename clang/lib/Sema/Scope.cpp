@@ -17,7 +17,7 @@
 
 using namespace clang;
 
-void Scope::setFlags(Scope *parent, unsigned flags) {
+void Scope::setFlags(Scope *parent, uint64_t flags) {
   AnyParent = parent;
   Flags = flags;
 
@@ -92,14 +92,14 @@ void Scope::setFlags(Scope *parent, unsigned flags) {
   }
 }
 
-void Scope::Init(Scope *parent, unsigned flags) {
+void Scope::Init(Scope *parent, uint64_t flags) {
   setFlags(parent, flags);
 
   DeclsInScope.clear();
   UsingDirectives.clear();
   Entity = nullptr;
   ErrorTrap.reset();
-  PrecedingLabel = nullptr;
+  PrecedingLabels.clear();
   NRVO = std::nullopt;
 }
 
@@ -113,18 +113,23 @@ bool Scope::containedInPrototypeScope() const {
   return false;
 }
 
-void Scope::AddFlags(unsigned FlagsToSet) {
-  assert((FlagsToSet & ~(BreakScope | ContinueScope)) == 0 &&
-         "Unsupported scope flags");
-  if (FlagsToSet & BreakScope) {
-    assert((Flags & BreakScope) == 0 && "Already set");
-    BreakParent = this;
-  }
-  if (FlagsToSet & ContinueScope) {
-    assert((Flags & ContinueScope) == 0 && "Already set");
-    ContinueParent = this;
-  }
-  Flags |= FlagsToSet;
+void Scope::EnterLoopBody(llvm::ArrayRef<LabelDecl *> Labels) {
+  Flags |= BreakScope | ContinueScope;
+  BreakParent = ContinueParent = this;
+  PrecedingLabels.assign(Labels.begin(), Labels.end());
+}
+
+void Scope::EnterSwitchBody(llvm::ArrayRef<LabelDecl *> Labels) {
+  Flags |= BreakScope;
+  BreakParent = this;
+  PrecedingLabels.assign(Labels.begin(), Labels.end());
+}
+
+void Scope::LeaveLoopBody() {
+  Flags &= ~(BreakScope | ContinueScope);
+  BreakParent = getParent()->BreakParent;
+  ContinueParent = getParent()->ContinueParent;
+  PrecedingLabels.clear();
 }
 
 // The algorithm for updating NRVO candidate is as follows:
@@ -197,13 +202,13 @@ void Scope::applyNRVO() {
 LLVM_DUMP_METHOD void Scope::dump() const { dumpImpl(llvm::errs()); }
 
 void Scope::dumpImpl(raw_ostream &OS) const {
-  unsigned Flags = getFlags();
+  uint64_t Flags = getFlags();
   bool HasFlags = Flags != 0;
 
   if (HasFlags)
     OS << "Flags: ";
 
-  std::pair<unsigned, const char *> FlagInfo[] = {
+  std::pair<uint64_t, const char *> FlagInfo[] = {
       {FnScope, "FnScope"},
       {BreakScope, "BreakScope"},
       {ContinueScope, "ContinueScope"},
@@ -229,14 +234,15 @@ void Scope::dumpImpl(raw_ostream &OS) const {
       {CompoundStmtScope, "CompoundStmtScope"},
       {ClassInheritanceScope, "ClassInheritanceScope"},
       {CatchScope, "CatchScope"},
-      {ConditionVarScope, "ConditionVarScope"},
+      {ExpansionStmtScope, "ExpansionStmtScope"},
       {OpenMPOrderClauseScope, "OpenMPOrderClauseScope"},
       {LambdaScope, "LambdaScope"},
       {OpenACCComputeConstructScope, "OpenACCComputeConstructScope"},
       {TypeAliasScope, "TypeAliasScope"},
       {FriendScope, "FriendScope"},
       {OpenACCComputeConstructScope, "OpenACCComputeConstructScope"},
-      {OpenACCLoopConstructScope, "OpenACCLoopConstructScope"}};
+      {OpenACCLoopConstructScope, "OpenACCLoopConstructScope"},
+      {ContractAssertScope, "ContractAssertScope"}};
 
   for (auto Info : FlagInfo) {
     if (Flags & Info.first) {

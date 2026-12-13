@@ -63,6 +63,16 @@ public:
   /// Checks if an element was initialized.
   bool isElementInitialized(unsigned I) const;
 
+  /// A copy of this map (contract predicate rollback, PredicateRollback).
+  InitMap *clone() const {
+    auto *C = new InitMap(NumElems);
+    C->UninitFields = UninitFields;
+    C->DeadFields = DeadFields;
+    for (size_t I = 0, N = numFields(NumElems); I != N; ++I)
+      C->Data[I] = Data[I];
+    return C;
+  }
+
 private:
   /// Returns a pointer to storage.
   T *data() { return Data.get(); }
@@ -82,7 +92,7 @@ struct InitMapPtr final {
   /// V's value after the initmap has been destroyed because
   /// all its elements have already been initialized.
   static constexpr intptr_t AllInitializedValue = 1;
-  uintptr_t V = 0;
+  uintptr_t V = NoInitMapValue;
 
   explicit InitMapPtr() = default;
   bool hasInitMap() const {

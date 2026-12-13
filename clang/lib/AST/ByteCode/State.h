@@ -17,9 +17,11 @@
 #include "clang/AST/ASTDiagnostic.h"
 #include "clang/AST/Expr.h"
 #include "clang/AST/OptionalDiagnostic.h"
+#include "clang/AST/SemaProxy.h"
 
 namespace clang {
-class OptionalDiagnostic;
+class ContractStmt;
+class SemaProxy;
 
 /// Kinds of access we can perform on an object, for diagnostics. Note that
 /// we consider a member function call to be a kind of access, even though
@@ -37,7 +39,8 @@ enum AccessKinds {
   AK_Construct,
   AK_Destroy,
   AK_IsWithinLifetime,
-  AK_Dereference
+  AK_Dereference,
+  AK_VirtualBaseConversion
 };
 
 /// The order of this enum is important for diagnostics.
@@ -80,18 +83,24 @@ class SourceInfo;
 /// Interface for the VM to interact with the AST walker's context.
 class State {
 public:
-  State(ASTContext &ASTCtx, Expr::EvalStatus &EvalStatus)
-      : Ctx(ASTCtx), EvalStatus(EvalStatus) {}
+  State(ASTContext &ASTCtx, SemaProxy *SProxy, Expr::EvalStatus &EvalStatus)
+      : EvaluateContracts(!SProxy || SProxy->evaluateContracts()), Ctx(ASTCtx),
+        SProxy(SProxy), EvalStatus(EvalStatus) {}
   virtual ~State();
 
   virtual const Frame *getCurrentFrame() = 0;
-  virtual const Frame *getBottomFrame() const = 0;
   virtual unsigned getCallStackDepth() = 0;
   virtual bool stepsLeft() const = 0;
 
   Expr::EvalStatus &getEvalStatus() const { return EvalStatus; }
   ASTContext &getASTContext() const { return Ctx; }
+  SemaProxy *getSemaProxy() const { return SProxy; }
   const LangOptions &getLangOpts() const { return Ctx.getLangOpts(); }
+
+  /// If \c DiagId should be relaxed as per the current evaluation settings,
+  /// emit it as a warning instead of an error. Returns \c true if a relaxed
+  /// diagnostic was emitted, \c false otherwise.
+  bool emitRelaxedDiag(SourceLocation Loc, diag::kind DiagId);
 
   /// Note that we have had a side-effect, and determine whether we should
   /// keep evaluating.
@@ -163,9 +172,7 @@ public:
 
   /// Add a note to a prior diagnostic.
   OptionalDiagnostic Note(SourceLocation Loc, diag::kind DiagId);
-
-  /// Add a stack of notes to a prior diagnostic.
-  void addNotes(ArrayRef<PartialDiagnosticAt> Diags);
+  OptionalDiagnostic Note(SourceInfo Loc, diag::kind DiagId);
 
   /// Directly reports a diagnostic message.
   DiagnosticBuilder report(SourceLocation Loc, diag::kind DiagId);
@@ -173,6 +180,44 @@ public:
   /// Whether or not we're in a context where the front end requires a
   /// constant value.
   bool InConstantContext = false;
+
+  /// Whether contract assertions are evaluated: false when the evaluation's
+  /// SemaProxy gives them all the ignore semantic (Sema's
+  /// IgnoreContractsInConstantEvaluationRAII).
+  bool EvaluateContracts = true;
+
+  // Whether the evaluation reached a contract assertion it did not evaluate
+  // because EvaluateContracts is false.  Kept here rather than in the
+  // EvalStatus, which a speculative evaluation restores, and reported in it
+  // when the evaluation finishes (EvalStatus::SkippedContract).
+  bool SkippedContract = false;
+
+  /// A contract violation met during a constant evaluation in a constant
+  /// context ([basic.contract.eval]).  There are three kinds: the predicate
+  /// of a checked assertion is false; its evaluation exits via an exception;
+  /// or it is not a core constant expression.  Clang does not implement
+  /// exceptions in constant evaluation (P3068), so evaluating a
+  /// throw-expression is itself not a core constant expression, and a
+  /// predicate that would exit via an exception is recorded as the third
+  /// kind, its note pointing at the throw.  Recorded are the assertion,
+  /// whether its semantic terminates, and for a terminating one the
+  /// diagnostics to report -- the error at the assertion with the call stack
+  /// where it was met, and for a predicate that was not a core constant
+  /// expression the notes saying why.  Call is where the outermost call of
+  /// the evaluation that reached the assertion begins.  Both evaluators
+  /// record them; ContractViolationReport in ExprConstant.cpp reports them
+  /// once the evaluation is known to have completed.
+  struct RecordedContractViolation {
+    const ContractStmt *S;
+    bool Terminating;
+    SmallVector<PartialDiagnosticAt, 2> Diags;
+    SourceLocation Call;
+  };
+  using ContractViolationList = SmallVector<RecordedContractViolation, 2>;
+
+  /// The contract violations of this evaluation, once per assertion, in
+  /// evaluation order.  Reported only if the evaluation completes.
+  ContractViolationList ContractViolations;
 
   /// Whether we're checking that an expression is a potential constant
   /// expression. If so, do not fail on constructs that could become constant
@@ -189,6 +234,7 @@ public:
 
   EvaluationMode EvalMode;
   ASTContext &Ctx;
+  SemaProxy *SProxy;
   Expr::EvalStatus &EvalStatus;
 
 private:
@@ -204,8 +250,10 @@ private:
 
   PartialDiagnostic &addDiag(SourceLocation Loc, diag::kind DiagId);
 
+  void addExtendedDiag(SourceLocation Loc, diag::kind DiagId);
+
   OptionalDiagnostic diag(SourceLocation Loc, diag::kind DiagId,
-                          unsigned ExtraNotes, bool IsCCEDiag);
+                          unsigned ExtraNotes, bool IsFFDiag);
 
   /// Should we continue evaluation after encountering undefined behavior?
   bool keepEvaluatingAfterUndefinedBehavior() const;

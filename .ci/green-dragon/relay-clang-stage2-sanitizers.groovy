@@ -1,5 +1,10 @@
 branchName = 'main'
 
+properties([
+    buildDiscarder(logRotator(numToKeepStr: '20')),
+    disableConcurrentBuilds()
+])
+
 library identifier: "zorg-shared-lib@${branchName}",
         retriever: modernSCM([
             $class: 'GitSCMSource',

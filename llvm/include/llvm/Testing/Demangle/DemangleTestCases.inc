@@ -29743,6 +29743,29 @@
 {"_Z1fIiEDTeqfp1_LDnEEicPT_",
  "decltype(fp1 == nullptr) f<int>(int, char, int*)"},
 {"_ZZN1S1fEiiEd0_NKUlvE_clEv", "S::f(int, int)::'lambda'()::operator()() const"},
+// Closure types in function contract specifiers (proposed):
+//   Z <function encoding> Ec [<contract-specifier number>] _ <entity name>
+{"_ZZ1fiEc_NKUliE_clEi", "f(int)::{contract#1}::'lambda'(int)::operator()(int) const"},
+{"_ZZ1fiEc0_NKUliE_clEi", "f(int)::{contract#2}::'lambda'(int)::operator()(int) const"},
+{"_ZZ1kiEc1_NKUliE_clEi", "k(int)::{contract#3}::'lambda'(int)::operator()(int) const"},
+{"_ZZ1hiEc_NKUlvE0_clEv", "h(int)::{contract#1}::'lambda0'()::operator()() const"},
+{"_ZZ1niEc10_NKUliE_clEi", "n(int)::{contract#12}::'lambda'(int)::operator()(int) const"},
+{"_ZTIZ1fiEc_UliE_", "typeinfo for f(int)::{contract#1}::'lambda'(int)"},
+{"_ZZZ1fiEc_NKUlvE_clEvE1n", "f(int)::{contract#1}::'lambda'()::operator()() const::n"},
+{"_ZGVZZ1fiEc_NKUlvE_clEvE1n", "guard variable for f(int)::{contract#1}::'lambda'()::operator()() const::n"},
+{"_Z4callIZ1fiEc_UliE_EbT_i", "bool call<f(int)::{contract#1}::'lambda'(int)>(f(int)::{contract#1}::'lambda'(int), int)"},
+{"_ZZ3posIiEbT_Ec_NKUliE_clEi", "bool pos<int>(int)::{contract#1}::'lambda'(int)::operator()(int) const"},
+{"_ZZZ1miENKUliE_clEiEc_NKUliE_clEi", "m(int)::'lambda'(int)::operator()(int) const::{contract#1}::'lambda'(int)::operator()(int) const"},
+{"_ZZN1SC1EiEc_NKUliE_clEi", "S::S(int)::{contract#1}::'lambda'(int)::operator()(int) const"},
+{"_ZZW1m1fiEc_NKUliE_clEi", "f@m(int)::{contract#1}::'lambda'(int)::operator()(int) const"},
+// Static local variables and local classes in function contract specifiers
+// (in a GNU statement expression), with and without a discriminator.
+{"_ZZ1fiEc_1n", "f(int)::{contract#1}::n"},
+{"_ZGVZ1fiEc_1n", "guard variable for f(int)::{contract#1}::n"},
+{"_ZZ1fiEc0_1n_0", "f(int)::{contract#2}::n"},
+{"_ZZ1fiEc0_N1S1gEv", "f(int)::{contract#2}::S::g()"},
+{"_ZZ1fiEc0_N1S1gE_0v", "f(int)::{contract#2}::S::g()"},
+{"_ZZZ1miENKUliE_clEiEc_1n", "m(int)::'lambda'(int)::operator()(int) const::{contract#1}::n"},
 {"_Z3fooPM2ABi", "foo(int AB::**)"},
 {"_Z1rM1GFivEMS_KFivES_M1HFivES1_4whatIKS_E5what2IS8_ES3_", "r(int (G::*)(), int (G::*)() const, G, int (H::*)(), int (G::*)(), what<G const>, what2<G const>, int (G::*)() const)"},
 {"_Z1fPU11objcproto1A11objc_object", "f(id<A>)"},
@@ -29994,6 +30017,10 @@
 // See https://github.com/llvm/llvm-project/issues/108009.
 {"_ZN3FooIiE6methodIb3BarEEvT0_IT_ES3_IiE", "void Foo<int>::method<bool, Bar>(Bar<bool>, Bar<int>)"},
 
+// Cast target types must be printed in full.
+{"_Z1fIXscA_iLi0EEEvv", "void f<static_cast<int []>(0)>()"},
+{"_Z3fooIXscPFviEadL_Z5printiEEEvv", "void foo<static_cast<void (*)(int)>(&print(int))>()"},
+
 // C++20 class type non-type template parameters:
 {"_Z1fIXtl1BLPi0ELi1EEEEvv", "void f<B{(int*)0, 1}>()"},
 {"_Z1fIXtl1BLPi32EEEEvv", "void f<B{(int*)32}>()"},
@@ -30187,6 +30214,10 @@
 {"_ZZNH3Foo3fooES_iENK4Foo24foo2Ev", "Foo::foo(this Foo, int)::Foo2::foo2() const" },
 {"_ZNH3FooclERKS_", "Foo::operator()(this Foo const&)"},
 
+// C++26 pack indexing
+{"_Z3fooILi0ETpTnDaJLi1ELi2EEEDTsyT0_T_Ev", "decltype((1, 2...)[0]) foo<0, 1, 2>()"},
+{"_Z1gILi0EJciEEDyT0_T_v", "(char, int)[0] g<0, char, int>()"},
+
 // fixed-point types as defined in the N1169 draft of ISO/IEC DTR 18037
 {"_Z1fDAs", "f(short _Accum)"},
 {"_Z1fDAt", "f(unsigned short _Accum)"},
@@ -30219,4 +30250,18 @@
 {"_Z3fooIPU9__ptrauthILj1ELb0ELj64EEPiEvT_", "void foo<int* __ptrauth<1u, false, 64u>*>(int* __ptrauth<1u, false, 64u>*)"},
 
 {"_ZN1CpmEi", "C::operator->*(int)"},
+
+// AllocToken instrumentation
+{"__alloc_token__Znwm", "operator new(unsigned long) (.alloc_token)"},
+{"__alloc_token__Znam", "operator new[](unsigned long) (.alloc_token)"},
+{"__alloc_token__ZnwmRKSt9nothrow_t", "operator new(unsigned long, std::nothrow_t const&) (.alloc_token)"},
+{"__alloc_token__ZnamRKSt9nothrow_t", "operator new[](unsigned long, std::nothrow_t const&) (.alloc_token)"},
+{"__alloc_token_0__Znwm", "operator new(unsigned long) (.alloc_token)"},
+{"__alloc_token_1__Znam", "operator new[](unsigned long) (.alloc_token)"},
+{"__alloc_token_123__ZnwmRKSt9nothrow_t", "operator new(unsigned long, std::nothrow_t const&) (.alloc_token)"},
+{"__alloc_token__Znwm.llvm.1234", "operator new(unsigned long) (.llvm.1234) (.alloc_token)"},
+{"__alloc_token_123__Z3foov", "foo() (.alloc_token)"},
+{"_Z1fILDu114EEvv", "void f<(char8_t)114>()"},
+{"_Z16ManglingTestNTTPILDB99_38EEvv", "void ManglingTestNTTP<(_BitInt(99))38>()"},
+{"_Z1fILDn0EEvv", "void f<nullptr>()"},
     // clang-format on

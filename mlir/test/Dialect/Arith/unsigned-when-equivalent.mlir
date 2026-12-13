@@ -33,7 +33,7 @@ func.func @not_with_maybe_overflow(%arg0 : i32) -> (i32, i32, i32, i32, i32, i32
 }
 
 // CHECK-LABEL: func @yes_with_no_overflow
-// CHECK: arith.divui
+// CHECK: arith.divui {{.*}} exact {test.marker}
 // CHECK: arith.ceildivui
 // CHECK: arith.divui
 // CHECK: arith.remui
@@ -50,7 +50,7 @@ func.func @yes_with_no_overflow(%arg0 : i32) -> (i32, i32, i32, i32, i32, i32, i
     %c4 = arith.constant 4 : i32
     %0 = arith.minui %arg0, %ci32_almost_smax : i32
     %1 = arith.addi %0, %c1 : i32
-    %2 = arith.divsi %1, %c4 : i32
+    %2 = arith.divsi %1, %c4 exact {test.marker} : i32
     %3 = arith.ceildivsi %1, %c4 : i32
     %4 = arith.floordivsi %1, %c4 : i32
     %5 = arith.remsi %1, %c4 : i32
@@ -113,4 +113,60 @@ func.func @gpu_func(%arg0: memref<2x32xf32>, %arg1: memref<2x32xf32>, %arg2: mem
     gpu.terminator
   } 
   return %arg1 : memref<2x32xf32> 
+}
+
+// Unsigned `scf.for` with a dynamic upper bound can reach values with the sign
+// bit set (`>= 2^63`), so `divsi` on the IV must not be rewritten to `divui`.
+// CHECK-LABEL: @unsigned_for_dynamic_ub
+// CHECK:         scf.for unsigned %[[IV:.*]] =
+// CHECK:           arith.divsi %[[IV]]
+func.func @unsigned_for_dynamic_ub(%ub: index, %out: memref<?xindex>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c8 = arith.constant 8 : index
+  %step = arith.constant 9223372036854775807 : index
+  scf.for unsigned %iv = %c1 to %ub step %step {
+    %q = arith.divsi %iv, %c8 : index
+    memref.store %q, %out[%c0] : memref<?xindex>
+  }
+  return
+}
+
+// Unsigned `scf.for` with an upper bound <= INT64_MAX keeps the sign bit clear
+// across the entire loop, so `divsi` on the IV can still be rewritten to
+// `divui`.
+// CHECK-LABEL: @unsigned_for_bounded_ub
+// CHECK:         scf.for unsigned %[[IV:.*]] =
+// CHECK:           arith.divui %[[IV]]
+func.func @unsigned_for_bounded_ub(%out: memref<?xindex>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c8 = arith.constant 8 : index
+  %c1024 = arith.constant 1024 : index
+  scf.for unsigned %iv = %c0 to %c1024 step %c1 {
+    %q = arith.divsi %iv, %c8 : index
+    memref.store %q, %out[%c0] : memref<?xindex>
+  }
+  return
+}
+
+// Unsigned `scf.parallel` with a dynamic upper bound can also reach values
+// with the sign bit set, so `divsi` on the IV must stay signed.
+// CHECK-LABEL: @unsigned_parallel_dynamic_ub
+// CHECK:         scf.parallel unsigned (%[[IV:.*]]) =
+// CHECK:           arith.divsi %[[IV]]
+func.func @unsigned_parallel_dynamic_ub(%ub: index) -> index {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c8 = arith.constant 8 : index
+  %step = arith.constant 9223372036854775807 : index
+  %res = scf.parallel unsigned (%iv) = (%c1) to (%ub) step (%step) init(%c0) -> index {
+    %q = arith.divsi %iv, %c8 : index
+    scf.reduce(%q : index) {
+    ^bb0(%lhs: index, %rhs: index):
+      %acc = arith.addi %lhs, %rhs : index
+      scf.reduce.return %acc : index
+    }
+  }
+  return %res : index
 }

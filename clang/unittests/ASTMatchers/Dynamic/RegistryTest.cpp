@@ -142,6 +142,35 @@ TEST_F(RegistryTest, CanConstructNoArgs) {
   EXPECT_FALSE(matches(BoolSnippet, IsArrowValue));
 }
 
+TEST_F(RegistryTest, ContractMatchers) {
+  for (StringRef Name :
+       {
+           "contractStmt",
+           "contractSpecifierDecl",
+           "contractResultBindingDecl",
+           "hasContractSpecifier",
+           "hasAnyContract",
+           "hasResultName",
+           "forEachContract",
+           "isPrecondition",
+           "isPostcondition",
+           "isContractAssert",
+           "hasFunctionContracts",
+       })
+    EXPECT_TRUE(lookupMatcherCtor(Name).has_value()) << Name.str();
+
+  Matcher<Decl> Value =
+      constructMatcher("functionDecl", constructMatcher("hasFunctionContracts"))
+          .getTypedMatcher<Decl>();
+  EXPECT_TRUE(matchesConditionally("void f(int x) pre(x > 0);", Value,
+                                   /*ExpectMatch=*/true,
+                                   {"-std=c++26", "-fcontracts"}));
+  EXPECT_TRUE(matchesConditionally("void f(int x);", Value,
+                                   /*ExpectMatch=*/false,
+                                   {"-std=c++26", "-fcontracts"}));
+
+}
+
 TEST_F(RegistryTest, ConstructWithSimpleArgs) {
   Matcher<Decl> Value = constructMatcher(
       "namedDecl", constructMatcher("hasName", StringRef("X")))
@@ -285,6 +314,15 @@ TEST_F(RegistryTest, PolymorphicMatchers) {
   EXPECT_FALSE(matches("class Foo { public: Foo(); };", ConstructExpr));
   EXPECT_TRUE(
       matches("class Foo { public: Foo(); }; Foo foo = Foo();", ConstructExpr));
+}
+
+TEST_F(RegistryTest, DynCastAllOfConvertsArgumentsToDerivedKind) {
+  VariantMatcher AnyDecl = VariantMatcher::SingleMatcher(decl());
+  Matcher<Decl> Record =
+      constructMatcher("recordDecl", AnyDecl).getTypedMatcher<Decl>();
+
+  EXPECT_TRUE(matches("struct X {};", Record));
+  EXPECT_FALSE(matches("void f();", Record));
 }
 
 TEST_F(RegistryTest, TemplateArgument) {
@@ -488,8 +526,9 @@ TEST_F(RegistryTest, Completion) {
   // Polymorphic.
   EXPECT_TRUE(hasCompletion(
       Comps, "hasDescendant(",
-      "Matcher<NestedNameSpecifierLoc|QualType|TypeLoc|...> "
-      "hasDescendant(Matcher<NestedNameSpecifierLoc|QualType|TypeLoc|...>)"));
+      "Matcher<NestedNameSpecifier|NestedNameSpecifierLoc|QualType|...> "
+      "hasDescendant(Matcher<NestedNameSpecifier|NestedNameSpecifierLoc|"
+      "QualType|...>)"));
 
   CompVector WhileComps = getCompletions("whileStmt", 0);
 

@@ -7,7 +7,13 @@
 //===----------------------------------------------------------------------===//
 
 #include "clang-tidy/ClangTidyCheck.h"
-#include "clang-tidy/ClangTidyModuleRegistry.h"
+// TODO(LLVM 25): Remove this compatibility check when LLVM 25 branches.
+#include "clang/Basic/Version.h"
+#if CLANG_VERSION_MAJOR > 23
+#  include "clang-tidy/ClangTidyModule.h"
+#else
+#  include "clang-tidy/ClangTidyModuleRegistry.h"
+#endif
 
 #include "llvm/ADT/ArrayRef.h"
 
@@ -124,9 +130,16 @@ void header_exportable_declarations::registerMatchers(clang::ast_matchers::Match
     [[fallthrough]];
   case FileType::ModulePartition:
   case FileType::CompatModulePartition:
-    finder->addMatcher(namedDecl(anyOf(isExpansionInFileMatching(filename_), isExpansionInFileMatching(extra_header_)))
-                           .bind("header_exportable_declarations"),
-                       this);
+    // A partition has no never-matching default for extra_header_, as a header
+    // has, and an empty regex is an error (an assertion failure in a
+    // clang-tidy built with assertions), so match it only when it is given.
+    if (extra_header_.empty())
+      finder->addMatcher(
+          namedDecl(isExpansionInFileMatching(filename_)).bind("header_exportable_declarations"), this);
+    else
+      finder->addMatcher(namedDecl(anyOf(isExpansionInFileMatching(filename_), isExpansionInFileMatching(extra_header_)))
+                             .bind("header_exportable_declarations"),
+                         this);
     break;
   case FileType::Module:
   case FileType::CompatModule:

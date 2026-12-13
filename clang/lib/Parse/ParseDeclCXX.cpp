@@ -13,6 +13,7 @@
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/DeclTemplate.h"
 #include "clang/AST/PrettyDeclStackTrace.h"
+#include "clang/AST/StmtCXX.h"
 #include "clang/Basic/AttributeCommonInfo.h"
 #include "clang/Basic/Attributes.h"
 #include "clang/Basic/CharInfo.h"
@@ -57,9 +58,7 @@ Parser::DeclGroupPtrTy Parser::ParseNamespace(DeclaratorContext Context,
   while (MaybeParseGNUAttributes(attrs) || isAllowedCXX11AttributeSpecifier()) {
     if (isAllowedCXX11AttributeSpecifier()) {
       if (getLangOpts().CPlusPlus11)
-        Diag(Tok.getLocation(), getLangOpts().CPlusPlus17
-                                    ? diag::warn_cxx14_compat_ns_enum_attribute
-                                    : diag::ext_ns_enum_attribute)
+        DiagCompat(Tok.getLocation(), diag_compat::ns_enum_attribute)
             << 0 /*namespace*/;
       ParseCXX11Attributes(attrs);
     }
@@ -194,9 +193,7 @@ Parser::DeclGroupPtrTy Parser::ParseNamespace(DeclaratorContext Context,
 
   // If we're still good, complain about inline namespaces in non-C++0x now.
   if (InlineLoc.isValid())
-    Diag(InlineLoc, getLangOpts().CPlusPlus11
-                        ? diag::warn_cxx98_compat_inline_namespace
-                        : diag::ext_inline_namespace);
+    DiagCompat(InlineLoc, diag_compat::inline_namespace);
 
   // Enter a scope for the namespace.
   ParseScope NamespaceScope(this, Scope::DeclScope);
@@ -231,9 +228,11 @@ void Parser::ParseInnerNamespace(const InnerNamespaceInfoList &InnerNSs,
     while (!tryParseMisplacedModuleImport() && Tok.isNot(tok::r_brace) &&
            Tok.isNot(tok::eof)) {
       ParsedAttributes DeclAttrs(AttrFactory);
-      MaybeParseCXX11Attributes(DeclAttrs);
-      ParsedAttributes EmptyDeclSpecAttrs(AttrFactory);
-      ParseExternalDeclaration(DeclAttrs, EmptyDeclSpecAttrs);
+      ParsedAttributes DeclSpecAttrs(AttrFactory);
+      while (MaybeParseCXX11Attributes(DeclAttrs) ||
+             MaybeParseGNUAttributes(DeclSpecAttrs))
+        ;
+      ParseExternalDeclaration(DeclAttrs, DeclSpecAttrs);
     }
 
     // The caller is what called check -- we are simply calling
@@ -608,9 +607,7 @@ bool Parser::ParseUsingDeclarator(DeclaratorContext Context,
   }
 
   if (TryConsumeToken(tok::ellipsis, D.EllipsisLoc))
-    Diag(Tok.getLocation(), getLangOpts().CPlusPlus17
-                                ? diag::warn_cxx17_compat_using_declaration_pack
-                                : diag::ext_using_declaration_pack);
+    DiagCompat(Tok.getLocation(), diag_compat::using_declaration_pack);
 
   return false;
 }
@@ -625,10 +622,7 @@ Parser::DeclGroupPtrTy Parser::ParseUsingDeclaration(
 
   if (TryConsumeToken(tok::kw_enum, UELoc) && !InInitStatement) {
     // C++20 using-enum
-    Diag(UELoc, getLangOpts().CPlusPlus20
-                    ? diag::warn_cxx17_compat_using_enum_declaration
-                    : diag::ext_using_enum_declaration);
-
+    DiagCompat(UELoc, diag_compat::using_enum_declaration);
     DiagnoseCXX11AttributeExtension(PrefixAttrs);
 
     if (TemplateInfo.Kind != ParsedTemplateKind::NonTemplate) {
@@ -749,7 +743,7 @@ Parser::DeclGroupPtrTy Parser::ParseUsingDeclaration(
       return nullptr;
     }
 
-    ProhibitAttributes(PrefixAttrs);
+    ProhibitAttributes(PrefixAttrs, Tok.getLocation());
 
     Decl *DeclFromDeclSpec = nullptr;
     Scope *CurScope = getCurScope();
@@ -819,10 +813,7 @@ Parser::DeclGroupPtrTy Parser::ParseUsingDeclaration(
   }
 
   if (DeclsInGroup.size() > 1)
-    Diag(Tok.getLocation(),
-         getLangOpts().CPlusPlus17
-             ? diag::warn_cxx17_compat_multi_using_declaration
-             : diag::ext_multi_using_declaration);
+    DiagCompat(Tok.getLocation(), diag_compat::multi_using_declaration);
 
   // Eat ';'.
   DeclEnd = Tok.getLocation();
@@ -844,9 +835,7 @@ Decl *Parser::ParseAliasDeclarationAfterDeclarator(
     return nullptr;
   }
 
-  Diag(Tok.getLocation(), getLangOpts().CPlusPlus11
-                              ? diag::warn_cxx98_compat_alias_declaration
-                              : diag::ext_alias_declaration);
+  DiagCompat(Tok.getLocation(), diag_compat::alias_declaration);
 
   // Type alias templates cannot be specialized.
   int SpecKind = -1;
@@ -959,17 +948,11 @@ Decl *Parser::ParseStaticAssertDeclaration(SourceLocation &DeclEnd) {
 
   ExprResult AssertMessage;
   if (Tok.is(tok::r_paren)) {
-    unsigned DiagVal;
-    if (getLangOpts().CPlusPlus17)
-      DiagVal = diag::warn_cxx14_compat_static_assert_no_message;
-    else if (getLangOpts().CPlusPlus)
-      DiagVal = diag::ext_cxx_static_assert_no_message;
-    else if (getLangOpts().C23)
-      DiagVal = diag::warn_c17_compat_static_assert_no_message;
-    else
-      DiagVal = diag::ext_c_static_assert_no_message;
-    Diag(Tok, DiagVal) << getStaticAssertNoMessageFixIt(AssertExpr.get(),
-                                                        Tok.getLocation());
+    auto diag = getLangOpts().CPlusPlus
+                    ? diag_compat::cxx_static_assert_no_message
+                    : diag_compat::c_static_assert_no_message;
+    DiagCompat(Tok, diag) << getStaticAssertNoMessageFixIt(AssertExpr.get(),
+                                                           Tok.getLocation());
   } else {
     if (ExpectAndConsume(tok::comma)) {
       SkipUntil(tok::semi);
@@ -990,14 +973,16 @@ Decl *Parser::ParseStaticAssertDeclaration(SourceLocation &DeclEnd) {
     }
 
     if (ParseAsExpression) {
-      Diag(Tok,
-           getLangOpts().CPlusPlus26
-               ? diag::warn_cxx20_compat_static_assert_user_generated_message
-               : diag::ext_cxx_static_assert_user_generated_message);
       AssertMessage = ParseConstantExpressionInExprEvalContext();
-    } else if (tokenIsLikeStringLiteral(Tok, getLangOpts()))
+      if (Tok.is(tok::r_paren)) {
+        DiagCompat(Tok, diag_compat::static_assert_user_generated_message);
+      } else {
+        T.consumeClose();
+        return nullptr;
+      }
+    } else if (tokenIsLikeStringLiteral(Tok, getLangOpts())) {
       AssertMessage = ParseUnevaluatedStringLiteralExpression();
-    else {
+    } else {
       Diag(Tok, diag::err_expected_string_literal)
           << /*Source='static_assert'*/ 1;
       SkipMalformedDecl();
@@ -1010,8 +995,7 @@ Decl *Parser::ParseStaticAssertDeclaration(SourceLocation &DeclEnd) {
     }
   }
 
-  if (T.consumeClose())
-    return nullptr;
+  T.consumeClose();
 
   DeclEnd = Tok.getLocation();
   ExpectAndConsumeSemi(diag::err_expected_semi_after_static_assert, TokName);
@@ -1058,10 +1042,7 @@ SourceLocation Parser::ParseDecltypeSpecifier(DeclSpec &DS) {
     if (Tok.is(tok::kw_auto) && NextToken().is(tok::r_paren)) {
       // the typename-specifier in a function-style cast expression may
       // be 'auto' since C++23.
-      Diag(Tok.getLocation(),
-           getLangOpts().CPlusPlus14
-               ? diag::warn_cxx11_compat_decltype_auto_type_specifier
-               : diag::ext_decltype_auto_type_specifier);
+      DiagCompat(Tok.getLocation(), diag_compat::decltype_auto_type_specifier);
       ConsumeToken();
     } else {
       // Parse the expression
@@ -1082,7 +1063,6 @@ SourceLocation Parser::ParseDecltypeSpecifier(DeclSpec &DS) {
             PP.RevertCachedTokens(2);
             ConsumeToken(); // the semi.
             EndLoc = ConsumeAnyToken();
-            assert(Tok.is(tok::semi));
           } else {
             EndLoc = Tok.getLocation();
           }
@@ -1098,9 +1078,7 @@ SourceLocation Parser::ParseDecltypeSpecifier(DeclSpec &DS) {
     DS.setTypeArgumentRange(T.getRange());
     if (T.getCloseLocation().isInvalid()) {
       DS.SetTypeSpecError();
-      // FIXME: this should return the location of the last token
-      //        that was consumed (by "consumeClose()")
-      return T.getCloseLocation();
+      return Tok.getLocation();
     }
 
     if (Result.isInvalid()) {
@@ -1133,6 +1111,13 @@ void Parser::AnnotateExistingDecltypeSpecifier(const DeclSpec &DS,
   // make sure we have a token we can turn into an annotation token
   if (PP.isBacktrackEnabled()) {
     PP.RevertCachedTokens(1);
+    if (DS.getTypeSpecType() == TST_error) {
+      // We encountered an error in parsing 'decltype(...)' so lets annotate all
+      // the tokens in the backtracking cache - that we likely had to skip over
+      // to get to a token that allows us to resume parsing, such as a
+      // semi-colon.
+      EndLoc = PP.getLastCachedTokenLocation();
+    }
   } else
     PP.EnterToken(Tok, /*IsReinject*/ true);
 
@@ -1180,8 +1165,11 @@ SourceLocation Parser::ParsePackIndexingType(DeclSpec &DS) {
     return Tok.getEndLoc();
   }
 
-  ParsedType Ty = Actions.getTypeName(*Tok.getIdentifierInfo(),
-                                      Tok.getLocation(), getCurScope());
+  ParsedType Ty = Actions.getTypeName(
+      *Tok.getIdentifierInfo(), Tok.getLocation(), getCurScope(),
+      /*SS=*/nullptr, /*isClassName=*/false, /*HasTrailingDot=*/false,
+      /*ObjectType=*/nullptr, /*IsCtorOrDtorName=*/false,
+      /*WantNontrivialTypeSourceInfo=*/true);
   if (!Ty) {
     DS.SetTypeSpecError();
     return Tok.getEndLoc();
@@ -1208,6 +1196,96 @@ SourceLocation Parser::ParsePackIndexingType(DeclSpec &DS) {
                      Policy);
   DS.SetPackIndexingExpr(EllipsisLoc, IndexExpr.get());
   return T.getCloseLocation();
+}
+
+TemplateNameKind Parser::isPackIndexingTemplateName(UnqualifiedId &Name,
+                                                    TemplateTy &Template) {
+  assert(Tok.is(tok::identifier) && NextToken().is(tok::ellipsis) &&
+         GetLookAheadToken(2).is(tok::l_square) && "expected 'identifier...['");
+
+  // C++29 [temp.names]p1:
+  //   pack-index-template-name:
+  //     simple-template-name ... [ constant-expression ]
+  Name.setIdentifier(Tok.getIdentifierInfo(), Tok.getLocation());
+  CXXScopeSpec EmptySS;
+  bool MemberOfUnknownSpecialization = false;
+  TemplateNameKind TNK = Actions.isTemplateName(
+      getCurScope(), EmptySS, /*hasTemplateKeyword=*/false, Name,
+      /*ObjectType=*/nullptr, /*EnteringContext=*/false, Template,
+      MemberOfUnknownSpecialization, /*AllowTypoCorrection=*/false);
+
+  if (TNK == TNK_Undeclared_template || !Template)
+    return TNK_Non_template;
+  return TNK;
+}
+
+bool Parser::AnnotatePackIndexingTemplateName(CXXScopeSpec &SS,
+                                              UnqualifiedId &Name,
+                                              TemplateTy Template,
+                                              TemplateNameKind TNK) {
+  assert(Tok.is(tok::identifier) && "expected a simple-template-name");
+  SourceLocation NameLoc = ConsumeToken();
+  ConsumeToken(); // the ellipsis
+
+  BalancedDelimiterTracker T(*this, tok::l_square);
+  if (T.consumeOpen())
+    return true;
+  ExprResult IndexExpr = ParseConstantExpression();
+  if (T.consumeClose() || !IndexExpr.isUsable() || Template.get().isNull())
+    return true;
+
+  TemplateName Indexed = Actions.ActOnPackIndexingTemplateName(
+      Template.get(), NameLoc, IndexExpr.get());
+
+  // If we are unable to index a template name, treat is as a non
+  // template and recover by eating the arguments and producing a
+  // TypeError annotation.
+  if (Indexed.isNull())
+    TNK = TNK_Non_template;
+
+  Template = TemplateTy::make(Indexed);
+
+  // C++29 [temp.names]p7:
+  //   A < is interpreted as the delimiter of a template-argument-list if
+  //   [...] it follows a pack-index-template-name.
+  if (Tok.is(tok::less))
+    return AnnotateTemplateIdToken(Template, TNK, SS,
+                                   /*TemplateKWLoc=*/SourceLocation(), Name,
+                                   /*AllowTypeAnnotation=*/false);
+
+  // Every token of the pack-index-template-name has been consumed,
+  // reinject the last token to produce an annotation.
+  if (PP.isBacktrackEnabled())
+    PP.RevertCachedTokens(1);
+  else
+    PP.EnterToken(Tok, /*IsReinject=*/true);
+
+  // C++29 [dcl.type.simple]p1:
+  //   A type specifier is a placeholder for a deduced class type if [...] it
+  //   is of the form typename pack-index-template-name.
+  if (Indexed.isNull() ||
+      ((TNK == TNK_Type_template || TNK == TNK_Dependent_template_name) &&
+       getLangOpts().CPlusPlus17)) {
+    TypeResult Type =
+        Indexed.isNull()
+            ? TypeError()
+            : Actions.ActOnPackIndexingDeducedTemplateSpecializationType(
+                  Indexed, NameLoc);
+    Tok.setKind(tok::annot_typename);
+    setTypeAnnotation(Tok, Type);
+  } else {
+    // A concept-name or a variable-template name.
+    Tok.setKind(tok::annot_template_id);
+    Tok.setAnnotationValue(TemplateIdAnnotation::Create(
+        /*TemplateKWLoc=*/SourceLocation(), NameLoc, Name.Identifier, OO_None,
+        Template, TNK, /*LAngleLoc=*/SourceLocation(),
+        /*RAngleLoc=*/SourceLocation(), /*TemplateArgs=*/{},
+        /*ArgsInvalid=*/false, TemplateIds));
+  }
+  Tok.setLocation(NameLoc);
+  Tok.setAnnotationEndLoc(T.getCloseLocation());
+  PP.AnnotateCachedTokens(Tok);
+  return Indexed.isNull();
 }
 
 void Parser::AnnotateExistingIndexedTypeNamePack(ParsedType T,
@@ -1238,7 +1316,7 @@ DeclSpec::TST Parser::TypeTransformTokToDeclSpec() {
 #define TRANSFORM_TYPE_TRAIT_DEF(_, Trait)                                     \
   case tok::kw___##Trait:                                                      \
     return DeclSpec::TST_##Trait;
-#include "clang/Basic/TransformTypeTraits.def"
+#include "clang/Basic/BuiltinTraits.inc"
   default:
     llvm_unreachable("passed in an unhandled type transformation built-in");
   }
@@ -1476,7 +1554,8 @@ bool Parser::isValidAfterTypeSpecifier(bool CouldBeBitfield) {
     return true;
   case tok::colon:
     return CouldBeBitfield || // enum E { ... }   :         2;
-           ColonIsSacred;     // _Generic(..., enum E :     2);
+           ColonIsSacred ||
+           ParsingGenericAssociationType; // _Generic(..., enum E :     2);
   // Microsoft compatibility
   case tok::kw___cdecl:      // struct foo {...} __cdecl      x;
   case tok::kw___fastcall:   // struct foo {...} __fastcall   x;
@@ -1601,7 +1680,7 @@ void Parser::ParseClassSpecifier(tok::TokenKind TagTokKind,
       !Tok.isAnnotation() && Tok.getIdentifierInfo() &&
       Tok.isOneOf(
 #define TRANSFORM_TYPE_TRAIT_DEF(_, Trait) tok::kw___##Trait,
-#include "clang/Basic/TransformTypeTraits.def"
+#include "clang/Basic/BuiltinTraits.inc"
           tok::kw___is_abstract,
           tok::kw___is_aggregate,
           tok::kw___is_arithmetic,
@@ -1695,8 +1774,12 @@ void Parser::ParseClassSpecifier(tok::TokenKind TagTokKind,
   PreserveAtomicIdentifierInfoRAII AtomicTokenGuard(
       Tok, ShouldChangeAtomicToIdentifier);
 
+  // We use a temporary scope when parsing the name specifier for a
+  // declaration with additional invalid type specifiers.
+  CXXScopeSpec InvalidDeclScope;
+  CXXScopeSpec &SS =
+      DS.hasTypeSpecifier() ? InvalidDeclScope : DS.getTypeSpecScope();
   // Parse the (optional) nested-name-specifier.
-  CXXScopeSpec &SS = DS.getTypeSpecScope();
   if (getLangOpts().CPlusPlus) {
     // "FOO : BAR" is not a potential typo for "FOO::BAR".  In this context it
     // is a base-specifier-list.
@@ -1979,7 +2062,10 @@ void Parser::ParseClassSpecifier(tok::TokenKind TagTokKind,
 
   bool Owned = false;
   SkipBodyInfo SkipBody;
-  if (TemplateId) {
+  if (TemplateId &&
+      (TUK != TagUseKind::Friend ||
+       TemplateInfo.Kind != ParsedTemplateKind::Template ||
+       TemplateId->isInvalid() || !TemplateId->Template.get().isDependent())) {
     // Explicit specialization, class template partial specialization,
     // or explicit instantiation.
     ASTTemplateArgsPtr TemplateArgsPtr(TemplateId->getTemplateArgs(),
@@ -1999,10 +2085,6 @@ void Parser::ParseClassSpecifier(tok::TokenKind TagTokKind,
           TemplateId->TemplateNameLoc, TemplateId->LAngleLoc, TemplateArgsPtr,
           TemplateId->RAngleLoc, attrs);
 
-      // Friend template-ids are treated as references unless
-      // they have template headers, in which case they're ill-formed
-      // (FIXME: "template <class T> friend class A<T>::B<int>;").
-      // We diagnose this error in ActOnClassTemplateSpecialization.
     } else if (TUK == TagUseKind::Reference ||
                (TUK == TagUseKind::Friend &&
                 TemplateInfo.Kind == ParsedTemplateKind::NonTemplate)) {
@@ -2099,11 +2181,17 @@ void Parser::ParseClassSpecifier(tok::TokenKind TagTokKind,
       SkipUntil(tok::semi, StopBeforeMatch);
     }
 
+    if (TemplateId) {
+      Name = nullptr;
+      NameLoc = TemplateId->TemplateNameLoc;
+    }
+
     TagOrTempResult = Actions.ActOnTemplatedFriendTag(
         getCurScope(), DS.getFriendSpecLoc(), TagType, StartLoc, SS, Name,
         NameLoc, EllipsisLoc, attrs,
         MultiTemplateParamsArg(TemplateParams ? &(*TemplateParams)[0] : nullptr,
-                               TemplateParams ? TemplateParams->size() : 0));
+                               TemplateParams ? TemplateParams->size() : 0),
+        TemplateId);
   } else {
     if (TUK != TagUseKind::Declaration && TUK != TagUseKind::Definition)
       ProhibitCXX11Attributes(attrs, diag::err_attributes_not_allowed,
@@ -2369,6 +2457,8 @@ void Parser::HandleMemberFunctionDeclDelays(Declarator &DeclaratorInfo,
     }
   }
 
+  NeedLateParse |= !DeclaratorInfo.getLateParsedContracts().empty();
+
   if (NeedLateParse) {
     // Push this method onto the stack of late-parsed method
     // declarations.
@@ -2389,6 +2479,9 @@ void Parser::HandleMemberFunctionDeclDelays(Declarator &DeclaratorInfo,
       LateMethod->ExceptionSpecTokens = FTI.ExceptionSpecTokens;
       FTI.ExceptionSpecTokens = nullptr;
     }
+
+    LateMethod->ContractTokens =
+        std::move(DeclaratorInfo.getLateParsedContracts());
   }
 }
 
@@ -2463,10 +2556,7 @@ void Parser::ParseOptionalCXX11VirtSpecifierSeq(VirtSpecifiers &VS,
     } else if (Specifier == VirtSpecifiers::VS_GNU_Final) {
       Diag(Tok.getLocation(), diag::ext_warn_gnu_final);
     } else {
-      Diag(Tok.getLocation(),
-           getLangOpts().CPlusPlus11
-               ? diag::warn_cxx98_compat_override_control_keyword
-               : diag::ext_override_control_keyword)
+      DiagCompat(Tok.getLocation(), diag_compat::override_control_keyword)
           << VirtSpecifiers::getSpecifierName(Specifier);
     }
     ConsumeToken();
@@ -2507,31 +2597,74 @@ bool Parser::ParseCXXMemberDeclaratorBeforeInitializer(
   //
   // NOTE: the latter two productions are a proposed bugfix rather than the
   // current grammar rules as of C++20.
-  if (Tok.isNot(tok::colon))
+  if (Tok.isNot(tok::colon)) {
+    DeclaratorInfo.setDeclarationLateAttrs(&LateParsedAttrs);
     ParseDeclarator(DeclaratorInfo);
-  else
+  } else
     DeclaratorInfo.SetIdentifier(nullptr, Tok.getLocation());
+
+  bool IsFunctionDeclarator = DeclaratorInfo.isFunctionDeclarator();
+  if (!IsFunctionDeclarator && !getLangOpts().MSVCCompat)
+    MaybeParseGNUAttributes(DeclaratorInfo, &LateParsedAttrs);
 
   if (getLangOpts().HLSL)
     MaybeParseHLSLAnnotations(DeclaratorInfo, nullptr,
                               /*CouldBeBitField*/ true);
 
-  if (!DeclaratorInfo.isFunctionDeclarator() && TryConsumeToken(tok::colon)) {
+  if (!IsFunctionDeclarator && TryConsumeToken(tok::colon)) {
     assert(DeclaratorInfo.isPastIdentifier() &&
            "don't know where identifier would go yet?");
     BitfieldSize = ParseConstantExpression();
     if (BitfieldSize.isInvalid())
       SkipUntil(tok::comma, StopAtSemi | StopBeforeMatch);
   } else if (Tok.is(tok::kw_requires)) {
-    ParseTrailingRequiresClause(DeclaratorInfo);
+    // A requires-clause here follows the declarator, and the contract -- if
+    // there was one -- was already taken by ParseFunctionDeclarator, so
+    // reaching this with a contract in hand means the two were written in the
+    // wrong order.  Diagnose, then parse the clause anyway: it is what the
+    // user meant, and attaching it keeps the rest of the declaration sane.
+    DiagnoseSpecifierAfterContract(DeclaratorInfo, Tok.getLocation(),
+                                   "requires");
+    TemplateParameterDepthRAII CurTemplateDepthTracker(TemplateParameterDepth);
+    // With abbreviated function templates - we need to explicitly add depth to
+    // account for the implicit template parameter list induced by the template.
+    if (DeclaratorInfo.getTemplateParameterLists().empty() &&
+        DeclaratorInfo.getInventedTemplateParameterList())
+      ++CurTemplateDepthTracker;
+    ParseTrailingRequiresClauseWithScope(DeclaratorInfo);
   } else {
     ParseOptionalCXX11VirtSpecifierSeq(
         VS, getCurrentClass().IsInterface,
         DeclaratorInfo.getDeclSpec().getFriendSpecLoc());
-    if (!VS.isUnset())
+    if (!VS.isUnset()) {
+      DiagnoseSpecifierAfterContract(
+          DeclaratorInfo, VS.getFirstLocation(),
+          VirtSpecifiers::getSpecifierName(VS.getLastSpecifier()));
       MaybeParseAndDiagnoseDeclSpecAfterCXX11VirtSpecifierSeq(DeclaratorInfo,
                                                               VS);
+    }
   }
+
+  // Anything reaching here has a virt-specifier-seq or a trailing
+  // requires-clause in front of it -- otherwise ParseFunctionDeclarator would
+  // already have taken the contract.  Neither of those makes the contract any
+  // less of a complete-class context, so a member function's contract still
+  // has to be deferred to the end of the class; parsing it here would hide
+  // every member declared after it.  ParseFunctionDeclarator left its verdict
+  // on the declarator for exactly this.
+  //
+  // A member function declared through a function type alias (`ft m
+  // pre(...);`) has no function chunk, so ParseFunctionDeclarator never saw
+  // it; its contracts are a complete-class context all the same.
+  if (isFunctionContractKeyword(Tok) &&
+      DeclaratorInfo.getContext() == DeclaratorContext::Member &&
+      declaresFunctionThroughTypedef(DeclaratorInfo))
+    DeclaratorInfo.setContractsAreLateParsed(true);
+  if (DeclaratorInfo.areContractsLateParsed() && isFunctionContractKeyword(Tok))
+    LateParseFunctionContractSpecifierSeq(
+        DeclaratorInfo.getLateParsedContracts());
+  else
+    ParseContractSpecifierSequence(DeclaratorInfo, /*EnterScope=*/true);
 
   // If a simple-asm-expr is present, parse it.
   if (Tok.is(tok::kw_asm)) {
@@ -2558,6 +2691,13 @@ bool Parser::ParseCXXMemberDeclaratorBeforeInitializer(
         VS, getCurrentClass().IsInterface,
         DeclaratorInfo.getDeclSpec().getFriendSpecLoc());
     if (!VS.isUnset()) {
+      // Same ordering rule as above; this is the GCC-compat route to a
+      // virt-specifier, so `void f() pre(true) [[x]] override;` arrives here
+      // rather than at the first ParseOptionalCXX11VirtSpecifierSeq.
+      DiagnoseSpecifierAfterContract(
+          DeclaratorInfo, VS.getFirstLocation(),
+          VirtSpecifiers::getSpecifierName(VS.getLastSpecifier()));
+
       // If we saw any GNU-style attributes that are known to GCC followed by a
       // virt-specifier, issue a GCC-compat warning.
       for (const ParsedAttr &AL : DeclaratorInfo.getAttributes())
@@ -2574,6 +2714,10 @@ bool Parser::ParseCXXMemberDeclaratorBeforeInitializer(
   if (!DeclaratorInfo.hasName() && BitfieldSize.isUnset()) {
     // If so, skip until the semi-colon or a }.
     SkipUntil(tok::r_brace, StopAtSemi | StopBeforeMatch);
+    // The caller gives up on this member without producing a declaration, so
+    // any cached contract tokens will never be replayed.
+    DiagnoseUnattachedLateParsedContracts(
+        DeclaratorInfo, diag::err_contract_on_invalid_declaration);
     return true;
   }
   return false;
@@ -2852,9 +2996,7 @@ Parser::DeclGroupPtrTy Parser::ParseCXXClassMemberDeclaration(
   // Handle C++26's variadic friend declarations. These don't even have
   // declarators, so we get them out of the way early here.
   if (DS.isFriendSpecifiedFirst() && Tok.isOneOf(tok::comma, tok::ellipsis)) {
-    Diag(Tok.getLocation(), getLangOpts().CPlusPlus26
-                                ? diag::warn_cxx23_variadic_friends
-                                : diag::ext_variadic_friends);
+    DiagCompat(Tok.getLocation(), diag_compat::variadic_friends);
 
     SourceLocation FriendLoc = DS.getFriendSpecLoc();
     SmallVector<Decl *> Decls;
@@ -2994,6 +3136,8 @@ Parser::DeclGroupPtrTy Parser::ParseCXXClassMemberDeclaration(
           cutOffParsing();
           Actions.CodeCompletion().CodeCompleteAfterFunctionEquals(
               DeclaratorInfo);
+          DiagnoseUnattachedLateParsedContracts(
+              DeclaratorInfo, diag::err_contract_on_invalid_declaration);
           return nullptr;
         }
       }
@@ -3019,6 +3163,8 @@ Parser::DeclGroupPtrTy Parser::ParseCXXClassMemberDeclaration(
         // Consume the optional ';'
         TryConsumeToken(tok::semi);
 
+        DiagnoseUnattachedLateParsedContracts(
+            DeclaratorInfo, diag::err_contract_on_invalid_declaration);
         return nullptr;
       }
 
@@ -3037,9 +3183,10 @@ Parser::DeclGroupPtrTy Parser::ParseCXXClassMemberDeclaration(
         for (unsigned i = 0, ni = CommonLateParsedAttrs.size(); i < ni; ++i) {
           CommonLateParsedAttrs[i]->addDecl(FunDecl);
         }
-        for (unsigned i = 0, ni = LateParsedAttrs.size(); i < ni; ++i) {
-          LateParsedAttrs[i]->addDecl(FunDecl);
-        }
+        // A parameter's attribute already has its parameter.
+        for (unsigned i = 0, ni = LateParsedAttrs.size(); i < ni; ++i)
+          if (LateParsedAttrs[i]->Decls.empty())
+            LateParsedAttrs[i]->addDecl(FunDecl);
       }
       LateParsedAttrs.clear();
 
@@ -3077,9 +3224,7 @@ Parser::DeclGroupPtrTy Parser::ParseCXXClassMemberDeclaration(
                  TemplateInfo.Kind == ParsedTemplateKind::NonTemplate) {
         // It's a default member initializer.
         if (BitfieldSize.get())
-          Diag(Tok, getLangOpts().CPlusPlus20
-                        ? diag::warn_cxx17_compat_bitfield_member_init
-                        : diag::ext_bitfield_member_init);
+          DiagCompat(Tok, diag_compat::bitfield_member_init);
         HasInClassInit = Tok.is(tok::equal) ? ICIS_CopyInit : ICIS_ListInit;
       } else {
         HasStaticInitializer = true;
@@ -3143,9 +3288,7 @@ Parser::DeclGroupPtrTy Parser::ParseCXXClassMemberDeclaration(
     // Handle the initializer.
     if (HasInClassInit != ICIS_NoInit) {
       // The initializer was deferred; parse it and cache the tokens.
-      Diag(Tok, getLangOpts().CPlusPlus11
-                    ? diag::warn_cxx98_compat_nonstatic_member_init
-                    : diag::ext_nonstatic_member_init);
+      DiagCompat(Tok, diag_compat::nonstatic_member_init);
 
       if (DeclaratorInfo.isArrayOfUnknownBound()) {
         // C++11 [dcl.array]p3: An array bound may also be omitted when the
@@ -3183,8 +3326,10 @@ Parser::DeclGroupPtrTy Parser::ParseCXXClassMemberDeclaration(
         for (unsigned i = 0, ni = CommonLateParsedAttrs.size(); i < ni; ++i)
           CommonLateParsedAttrs[i]->addDecl(ThisDecl);
 
+        // A parameter's attribute already has its parameter.
         for (unsigned i = 0, ni = LateParsedAttrs.size(); i < ni; ++i)
-          LateParsedAttrs[i]->addDecl(ThisDecl);
+          if (LateParsedAttrs[i]->Decls.empty())
+            LateParsedAttrs[i]->addDecl(ThisDecl);
       }
       Actions.FinalizeDeclaration(ThisDecl);
       DeclsInGroup.push_back(ThisDecl);
@@ -3194,6 +3339,22 @@ Parser::DeclGroupPtrTy Parser::ParseCXXClassMemberDeclaration(
               DeclSpec::SCS_typedef)
         HandleMemberFunctionDeclDelays(DeclaratorInfo, ThisDecl);
     }
+    // A member function declared through a function type alias
+    // names no parameter, so it has no default arguments or
+    // exception-specification to delay, only its contracts.
+    if (ThisDecl && !DeclaratorInfo.isFunctionDeclarator() &&
+        !DeclaratorInfo.getLateParsedContracts().empty() &&
+        ThisDecl->getAsFunction()) {
+      auto *LateMethod = new LateParsedMethodDeclaration(this, ThisDecl);
+      getCurrentClass().LateParsedDeclarations.push_back(LateMethod);
+      LateMethod->ContractTokens =
+          std::move(DeclaratorInfo.getLateParsedContracts());
+    }
+    // Nothing was produced for the cached contract tokens to be replayed
+    // against -- either the declaration failed outright, or it turned out not
+    // to be the member function declaration the caching was predicated on.
+    DiagnoseUnattachedLateParsedContracts(
+        DeclaratorInfo, diag::err_contract_on_invalid_declaration);
     LateParsedAttrs.clear();
 
     DeclaratorInfo.complete(ThisDecl);
@@ -3245,7 +3406,8 @@ Parser::DeclGroupPtrTy Parser::ParseCXXClassMemberDeclaration(
   }
 
   if (ExpectSemi &&
-      ExpectAndConsume(tok::semi, diag::err_expected_semi_decl_list)) {
+      ExpectAndConsume(tok::semi, diag::err_expected_semi_decl_list) &&
+      !isLikelyAtStartOfNewDeclaration()) {
     // Skip to end of block or statement.
     SkipUntil(tok::r_brace, StopAtSemi | StopBeforeMatch);
     // If we stopped at a ';', eat it.
@@ -3299,7 +3461,11 @@ ExprResult Parser::ParseCXXMemberInitializer(Decl *D, bool IsFunction,
             << 0 /* default */;
       else
         Diag(ConsumeToken(), diag::err_default_special_members)
-            << getLangOpts().CPlusPlus20;
+            << (getLangOpts().CPlusPlus29
+                    ? diag::DefaultableFunctionKinds::Cxx29
+                : getLangOpts().CPlusPlus20
+                    ? diag::DefaultableFunctionKinds::Cxx20
+                    : diag::DefaultableFunctionKinds::Default);
       return ExprError();
     }
   }
@@ -3569,9 +3735,7 @@ void Parser::ParseCXXMemberSpecification(SourceLocation RecordLoc,
         Diag(FinalLoc, diag::err_override_control_interface)
             << VirtSpecifiers::getSpecifierName(Specifier);
       else if (Specifier == VirtSpecifiers::VS_Final)
-        Diag(FinalLoc, getLangOpts().CPlusPlus11
-                           ? diag::warn_cxx98_compat_override_control_keyword
-                           : diag::ext_override_control_keyword)
+        DiagCompat(FinalLoc, diag_compat::override_control_keyword)
             << VirtSpecifiers::getSpecifierName(Specifier);
       else if (Specifier == VirtSpecifiers::VS_Sealed)
         Diag(FinalLoc, diag::ext_ms_sealed_keyword);
@@ -3738,9 +3902,7 @@ void Parser::DiagnoseUnexpectedNamespace(NamedDecl *D) {
   // Push '};' onto the token stream to recover.
   PP.EnterToken(Tok, /*IsReinject*/ true);
 
-  Tok.startToken();
-  Tok.setLocation(PP.getLocForEndOfToken(PrevTokLocation));
-  Tok.setKind(tok::semi);
+  Tok = Token::create(tok::semi, PP.getLocForEndOfToken(PrevTokLocation));
   PP.EnterToken(Tok, /*IsReinject*/ true);
 
   Tok.setKind(tok::r_brace);
@@ -3846,7 +4008,7 @@ MemInitResult Parser::ParseMemInitializer(Decl *ConstructorDecl) {
 
   // Parse the '('.
   if (getLangOpts().CPlusPlus11 && Tok.is(tok::l_brace)) {
-    Diag(Tok, diag::warn_cxx98_compat_generalized_initializer_lists);
+    Diag(Tok, diag::compat_cxx11_generalized_initializer_lists);
 
     // FIXME: Add support for signature help inside initializer lists.
     ExprResult InitList = ParseBraceInitializer();
@@ -4094,10 +4256,8 @@ TypeResult Parser::ParseTrailingReturnType(SourceRange &Range,
                                    : DeclaratorContext::TrailingReturn);
 }
 
-void Parser::ParseTrailingRequiresClause(Declarator &D) {
+void Parser::ParseTrailingRequiresClauseWithScope(Declarator &D) {
   assert(Tok.is(tok::kw_requires) && "expected requires");
-
-  SourceLocation RequiresKWLoc = ConsumeToken();
 
   // C++23 [basic.scope.namespace]p1:
   //   For each non-friend redeclaration or specialization whose target scope
@@ -4117,11 +4277,82 @@ void Parser::ParseTrailingRequiresClause(Declarator &D) {
   if (SS.isValid() && Actions.ShouldEnterDeclaratorScope(getCurScope(), SS))
     DeclScopeObj.EnterDeclaratorScope();
 
-  ExprResult TrailingRequiresClause;
   ParseScope ParamScope(this, Scope::DeclScope |
                                   Scope::FunctionDeclarationScope |
                                   Scope::FunctionPrototypeScope);
 
+  ParseTrailingRequiresClause(D);
+}
+
+bool Parser::DiagnoseSpecifierAfterContract(const Declarator &D,
+                                            SourceLocation Loc,
+                                            StringRef Spelling) {
+  // [class.mem.general]p11.4.1:
+  //
+  //   member-declarator:
+  //     declarator virt-specifier-seq[opt]
+  //         function-contract-specifier-seq[opt] pure-specifier[opt]
+  //     declarator requires-clause function-contract-specifier-seq[opt]
+  //
+  // so a function-contract-specifier-seq is the last thing before an optional
+  // pure-specifier: no virt-specifier and no requires-clause may follow it.
+  //
+  // The discriminator is whether a contract was actually SEEN, which is the
+  // late-parsed token list or the built sequence -- never
+  // areContractsLateParsed(), which ParseFunctionDeclarator sets for every
+  // member function declarator whether or not one was written, and which
+  // would therefore reject a plain `void f() override;`.
+  SourceLocation ContractLoc;
+  if (!D.getLateParsedContracts().empty())
+    ContractLoc = D.getLateParsedContracts().front().getLocation();
+  else if (D.getContracts())
+    ContractLoc = D.getContracts()->getBeginLoc();
+  else
+    return false;
+
+  Diag(Loc, diag::err_specifier_after_contract) << Spelling;
+  if (ContractLoc.isValid())
+    Diag(ContractLoc, diag::note_contract_specifier_here);
+  return true;
+}
+
+void Parser::ParseContractSpecifierSequenceWithScope(Declarator &D) {
+  assert(isFunctionContractKeyword(Tok) && "expected a contract specifier");
+
+  // A contract specifier is part of the declarator, so for an out-of-line
+  // definition it is inside the class's scope:
+  //
+  //   int S::f(int i) const pre(this->limit >= 0 && i > 0);
+  //
+  // Without entering the declarator scope the predicate is parsed with
+  // CurContext still at the enclosing namespace, so `limit` is an undeclared
+  // identifier and `this` has no type -- InitCXXThisScopeForDeclaratorIfRelevant
+  // asks whether CurContext is a record and gives up when it is not.  The
+  // DeclaratorScopeObj that ParseDirectDeclarator used has long since
+  // destructed by the time the caller reaches the contract.
+  //
+  // This mirrors ParseTrailingRequiresClauseWithScope above, which exists for
+  // exactly the same reason; see the wording citations there.  It
+  // deliberately does NOT open a ParseScope, because
+  // ParseContractSpecifierSequence opens its own prototype scope and
+  // re-enters the parameters into it.
+  CXXScopeSpec &SS = D.getCXXScopeSpec();
+  DeclaratorScopeObj DeclScopeObj(*this, SS);
+  if (SS.isValid() && Actions.ShouldEnterDeclaratorScope(getCurScope(), SS))
+    DeclScopeObj.EnterDeclaratorScope();
+
+  ParseContractSpecifierSequence(D, /*EnterScope=*/true);
+}
+
+void Parser::ParseTrailingRequiresClause(Declarator &D) {
+  assert(Tok.is(tok::kw_requires) && "expected requires");
+  assert(
+      getCurScope()->isFunctionPrototypeScope() &&
+      "trailing requires-clause must be parsed in a function prototype scope");
+
+  SourceLocation RequiresKWLoc = ConsumeToken();
+
+  ExprResult TrailingRequiresClause;
   Actions.ActOnStartTrailingRequiresClause(getCurScope(), D);
 
   std::optional<Sema::CXXThisScopeRAII> ThisScope;
@@ -4133,7 +4364,10 @@ void Parser::ParseTrailingRequiresClause(Declarator &D) {
   TrailingRequiresClause =
       Actions.ActOnFinishTrailingRequiresClause(TrailingRequiresClause);
 
-  if (!D.isDeclarationOfFunction()) {
+  // isDeclarationOfFunction looks only at the declarator's chunks, which a
+  // typedef of a function type has too; it declares a type, not a function.
+  if (!D.isDeclarationOfFunction() ||
+      D.getDeclSpec().getStorageClassSpec() == DeclSpec::SCS_typedef) {
     Diag(RequiresKWLoc,
          diag::err_requires_clause_on_declarator_not_declaring_a_function);
     return;
@@ -4297,18 +4531,14 @@ void Parser::ParseOpenMPAttributeArgs(const IdentifierInfo *AttrName,
     // If the attribute is named `directive`, we can consume its argument list
     // and push the tokens from it into the cached token stream for a new OpenMP
     // pragma directive.
-    Token OMPBeginTok;
-    OMPBeginTok.startToken();
-    OMPBeginTok.setKind(tok::annot_attr_openmp);
-    OMPBeginTok.setLocation(Tok.getLocation());
+    Token OMPBeginTok =
+        Token::createAnnotation(tok::annot_attr_openmp, Tok.getLocation());
     OpenMPTokens.push_back(OMPBeginTok);
 
     ConsumeAndStoreUntil(tok::r_paren, OpenMPTokens, /*StopAtSemi=*/false,
                          /*ConsumeFinalToken*/ false);
-    Token OMPEndTok;
-    OMPEndTok.startToken();
-    OMPEndTok.setKind(tok::annot_pragma_openmp_end);
-    OMPEndTok.setLocation(Tok.getLocation());
+    Token OMPEndTok = Token::createAnnotation(tok::annot_pragma_openmp_end,
+                                              Tok.getLocation());
     OpenMPTokens.push_back(OMPEndTok);
   } else {
     assert(AttrName->isStr("sequence") &&
@@ -4351,7 +4581,6 @@ static bool IsBuiltInOrStandardCXX11Attribute(IdentifierInfo *AttrName,
                                               IdentifierInfo *ScopeName) {
   switch (
       ParsedAttr::getParsedKind(AttrName, ScopeName, ParsedAttr::AS_CXX11)) {
-  case ParsedAttr::AT_CarriesDependency:
   case ParsedAttr::AT_Deprecated:
   case ParsedAttr::AT_FallThrough:
   case ParsedAttr::AT_CXX11NoReturn:
@@ -4532,9 +4761,10 @@ bool Parser::ParseCXX11AttributeArgs(
       // The attribute parsed successfully, but was not allowed to have any
       // arguments. It doesn't matter whether any were provided -- the
       // presence of the argument list (even if empty) is diagnosed.
-      Diag(LParenLoc, diag::err_cxx11_attribute_forbids_arguments)
-          << AttrName
-          << FixItHint::CreateRemoval(SourceRange(LParenLoc, *EndLoc));
+      auto D = Diag(LParenLoc, diag::err_cxx11_attribute_forbids_arguments)
+               << AttrName;
+      if (EndLoc)
+        D << FixItHint::CreateRemoval(SourceRange(LParenLoc, *EndLoc));
       Attr.setInvalid(true);
     }
   }
@@ -4577,13 +4807,8 @@ void Parser::ParseCXX11AttributeSpecifierInternal(ParsedAttributes &Attrs,
          "Not a double square bracket attribute list");
 
   SourceLocation OpenLoc = Tok.getLocation();
-  if (getLangOpts().CPlusPlus) {
-    Diag(OpenLoc, getLangOpts().CPlusPlus11 ? diag::warn_cxx98_compat_attribute
-                                            : diag::warn_ext_cxx11_attributes);
-  } else {
-    Diag(OpenLoc, getLangOpts().C23 ? diag::warn_pre_c23_compat_attributes
-                                    : diag::warn_ext_c23_attributes);
-  }
+  DiagCompat(OpenLoc, getLangOpts().CPlusPlus ? diag_compat::cxx11_attributes
+                                              : diag_compat::c23_attributes);
 
   ConsumeBracket();
   checkCompoundToken(OpenLoc, tok::l_square, CompoundToken::AttrBegin);
@@ -4592,9 +4817,7 @@ void Parser::ParseCXX11AttributeSpecifierInternal(ParsedAttributes &Attrs,
   SourceLocation CommonScopeLoc;
   IdentifierInfo *CommonScopeName = nullptr;
   if (Tok.is(tok::kw_using)) {
-    Diag(Tok.getLocation(), getLangOpts().CPlusPlus17
-                                ? diag::warn_cxx14_compat_using_attribute_ns
-                                : diag::ext_using_attribute_ns);
+    DiagCompat(Tok.getLocation(), diag_compat::using_attribute_ns);
     ConsumeToken();
 
     CommonScopeName = TryParseCXX11AttributeIdentifier(
@@ -4680,21 +4903,15 @@ void Parser::ParseCXX11AttributeSpecifierInternal(ParsedAttributes &Attrs,
       Diag(Tok, diag::err_cxx11_attribute_forbids_ellipsis) << AttrName;
   }
 
-  // If we hit an error and recovered by parsing up to a semicolon, eat the
-  // semicolon and don't issue further diagnostics about missing brackets.
-  if (Tok.is(tok::semi)) {
-    ConsumeToken();
-    return;
-  }
-
   SourceLocation CloseLoc = Tok.getLocation();
-  if (ExpectAndConsume(tok::r_square))
+  bool IsTokenNotFound = ExpectAndConsume(tok::r_square);
+  if (IsTokenNotFound)
     SkipUntil(tok::r_square);
   else if (Tok.is(tok::r_square))
     checkCompoundToken(CloseLoc, tok::r_square, CompoundToken::AttrEnd);
   if (EndLoc)
     *EndLoc = Tok.getLocation();
-  if (ExpectAndConsume(tok::r_square))
+  if (!IsTokenNotFound && ExpectAndConsume(tok::r_square))
     SkipUntil(tok::r_square);
 }
 
@@ -4822,11 +5039,8 @@ void Parser::ParseMicrosoftUuidAttributeArgs(ParsedAttributes &Attrs) {
     // ActOnStringLiteral() copies the string data into the literal, so it's
     // ok that the Token points to StrBuffer.
     Token Toks[1];
-    Toks[0].startToken();
-    Toks[0].setKind(tok::string_literal);
-    Toks[0].setLocation(StartLoc);
+    Toks[0] = Token::create(tok::string_literal, StartLoc, StrBuffer.size());
     Toks[0].setLiteralData(StrBuffer.data());
-    Toks[0].setLength(StrBuffer.size());
     StringLiteral *UuidString =
         cast<StringLiteral>(Actions.ActOnUnevaluatedStringLiteral(Toks).get());
     ArgExprs.push_back(UuidString);

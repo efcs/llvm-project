@@ -24,12 +24,19 @@ tablegen("HexagonGenSDNodeInfo") {
   td_file = "Hexagon.td"
 }
 
+tablegen("HexagonOptions") {
+  visibility = [ ":LLVMHexagonCodeGen" ]
+  args = [ "-gen-opt-parser-defs" ]
+  td_file = "HexagonOptions.td"
+}
+
 static_library("LLVMHexagonCodeGen") {
   deps = [
     ":HexagonGenCallingConv",
     ":HexagonGenDAGISel",
     ":HexagonGenDFAPacketizer",
     ":HexagonGenSDNodeInfo",
+    ":HexagonOptions",
     "MCTargetDesc",
     "TargetInfo",
     "//llvm/include/llvm/Config:llvm-config",
@@ -39,6 +46,7 @@ static_library("LLVMHexagonCodeGen") {
     "//llvm/lib/CodeGen/SelectionDAG",
     "//llvm/lib/IR",
     "//llvm/lib/MC",
+    "//llvm/lib/Option",
     "//llvm/lib/Passes",
     "//llvm/lib/Support",
     "//llvm/lib/Target",
@@ -48,6 +56,9 @@ static_library("LLVMHexagonCodeGen") {
   include_dirs = [ "." ]
   sources = [
     "BitTracker.cpp",
+    "HLXExpandPseudos.cpp",
+    "HexagonAggressiveRDFCopy.cpp",
+    "HexagonAlignGlobalArrays.cpp",
     "HexagonAsmPrinter.cpp",
     "HexagonBitSimplify.cpp",
     "HexagonBitTracker.cpp",
@@ -69,25 +80,32 @@ static_library("LLVMHexagonCodeGen") {
     "HexagonGenMux.cpp",
     "HexagonGenPredicate.cpp",
     "HexagonGlobalRegion.cpp",
+    "HexagonGlobalScheduler.cpp",
+    "HexagonGlobalSchedulerV2.cpp",
+    "HexagonHVXSaveRemark.cpp",
     "HexagonHardwareLoops.cpp",
     "HexagonHazardRecognizer.cpp",
     "HexagonISelDAGToDAG.cpp",
     "HexagonISelDAGToDAGHVX.cpp",
     "HexagonISelLowering.cpp",
+    "HexagonISelLoweringHLX.cpp",
     "HexagonISelLoweringHVX.cpp",
     "HexagonInstrInfo.cpp",
     "HexagonLiveVariables.cpp",
     "HexagonLoadStoreWidening.cpp",
     "HexagonLoopAlign.cpp",
     "HexagonLoopIdiomRecognition.cpp",
+    "HexagonLowerHLXPairAllocas.cpp",
     "HexagonMCInstLower.cpp",
     "HexagonMachineFunctionInfo.cpp",
     "HexagonMachineScheduler.cpp",
     "HexagonMask.cpp",
+    "HexagonMergeActivateWeight.cpp",
     "HexagonNewValueJump.cpp",
     "HexagonOptAddrMode.cpp",
     "HexagonOptimizeSZextends.cpp",
     "HexagonPeephole.cpp",
+    "HexagonPostRAHandleQFP.cpp",
     "HexagonQFPOptimizer.cpp",
     "HexagonRDFOpt.cpp",
     "HexagonRegisterInfo.cpp",
@@ -104,6 +122,7 @@ static_library("LLVMHexagonCodeGen") {
     "HexagonVectorCombine.cpp",
     "HexagonVectorLoopCarriedReuse.cpp",
     "HexagonVectorPrint.cpp",
+    "HexagonXQFloatGenerator.cpp",
     "RDFCopy.cpp",
     "RDFDeadCode.cpp",
   ]
@@ -122,5 +141,6 @@ group("Hexagon") {
     "Disassembler",
     "MCTargetDesc",
     "TargetInfo",
+    "Utils",
   ]
 }

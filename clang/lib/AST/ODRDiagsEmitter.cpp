@@ -9,6 +9,7 @@
 #include "clang/AST/ODRDiagsEmitter.h"
 #include "clang/AST/DeclFriend.h"
 #include "clang/AST/DeclTemplate.h"
+#include "clang/AST/StmtCXX.h"
 #include "clang/AST/ODRHash.h"
 #include "clang/Basic/DiagnosticAST.h"
 #include "clang/Basic/Module.h"
@@ -942,6 +943,7 @@ bool ODRDiagsEmitter::diagnoseMismatch(
     MethodDifferentTemplateArgument,
     MethodSingleBody,
     MethodDifferentBody,
+    MethodDifferentContracts,
     FriendTypeFunction,
     FriendType,
     FriendFunction,
@@ -1228,6 +1230,24 @@ bool ODRDiagsEmitter::diagnoseMismatch(
         DiagMethodNote(MethodDifferentTemplateArgument) << SecondTA << i + 1;
         return true;
       }
+    }
+
+    auto MethodContractsHash = [](const CXXMethodDecl *D) {
+      llvm::SmallVector<unsigned, 4> Hashes;
+      if (const ContractSpecifierDecl *Contracts = D->getContracts()) {
+        for (const ContractStmt *CS : Contracts->contracts()) {
+          Hashes.push_back(static_cast<unsigned>(CS->getContractKind()));
+          Hashes.push_back(CS->isTerminating());
+          Hashes.push_back(CS->hasResultName());
+          Hashes.push_back(computeODRHash(CS->getCond()));
+        }
+      }
+      return Hashes;
+    };
+    if (MethodContractsHash(FirstMethod) != MethodContractsHash(SecondMethod)) {
+      DiagMethodError(MethodDifferentContracts);
+      DiagMethodNote(MethodDifferentContracts);
+      return true;
     }
 
     // Compute the hash of the method as if it has no body.
@@ -1670,6 +1690,7 @@ bool ODRDiagsEmitter::diagnoseMismatch(
     ParameterSingleDefaultArgument,
     ParameterDifferentDefaultArgument,
     FunctionBody,
+    FunctionContracts,
   };
 
   std::string FirstModule = getOwningModuleNameForDiagnostic(FirstFunction);
@@ -1780,6 +1801,37 @@ bool ODRDiagsEmitter::diagnoseMismatch(
            "Undiagnosed parameter difference.");
   }
 
+  // The function contract specifiers: their number, kinds, terminating
+  // status, result-name presence, and predicates.
+  auto EffectiveContractsInModule = [](const FunctionDecl *FD)
+      -> const ContractSpecifierDecl * {
+    if (const ContractSpecifierDecl *Own = FD->getContracts())
+      return Own;
+    const Module *M = FD->getOwningModule();
+    for (const FunctionDecl *R : FD->redecls())
+      if (R->getOwningModule() == M && R->hasContracts())
+        return R->getContracts();
+    return nullptr;
+  };
+  auto ContractsHash = [&](const FunctionDecl *FD) {
+    llvm::SmallVector<unsigned, 4> Hashes;
+    if (const ContractSpecifierDecl *Contracts = EffectiveContractsInModule(FD))
+      for (const ContractStmt *CS : Contracts->contracts()) {
+        Hashes.push_back(static_cast<unsigned>(CS->getContractKind()));
+        Hashes.push_back(CS->isTerminating());
+        Hashes.push_back(CS->hasResultName());
+        Hashes.push_back(computeODRHash(CS->getCond()));
+      }
+    return Hashes;
+  };
+  if (ContractsHash(FirstFunction) != ContractsHash(SecondFunction)) {
+    DiagError(FirstFunction->getLocation(), FirstFunction->getSourceRange(),
+              FunctionContracts);
+    DiagNote(SecondFunction->getLocation(), SecondFunction->getSourceRange(),
+             FunctionContracts);
+    return true;
+  }
+
   // If no error has been generated before now, assume the problem is in
   // the body and generate a message.
   DiagError(FirstFunction->getLocation(), FirstFunction->getSourceRange(),
@@ -1853,8 +1905,9 @@ bool ODRDiagsEmitter::diagnoseMismatch(const EnumDecl *FirstEnum,
   }
 
   if (!FirstUnderlyingType.isNull() && !SecondUnderlyingType.isNull()) {
-    if (computeODRHash(FirstUnderlyingType) !=
-        computeODRHash(SecondUnderlyingType)) {
+    // Match AddEnumDecl, which hashes the canonical underlying type.
+    if (!Context.hasSameType(FirstEnum->getIntegerType(),
+                             SecondEnum->getIntegerType())) {
       DiagError(FirstEnum, DifferentSpecifiedTypes) << FirstUnderlyingType;
       DiagNote(SecondEnum, DifferentSpecifiedTypes) << SecondUnderlyingType;
       return true;

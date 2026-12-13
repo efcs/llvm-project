@@ -1,0 +1,19 @@
+## Closure types and other local entities (static local variables, local
+## classes) in a function contract specifier (pre or post) are numbered
+## within the specifier, encoded after the enclosing function as
+##   Z <function encoding> Ec [<contract-specifier number>] _ <entity name>
+## where the number is omitted for the first specifier and is n-2 for the nth.
+
+RUN: llvm-cxxfilt -n _ZZ1fiEc_NKUliE_clEi _ZZ1fiEc0_NKUliE_clEi _ZZ1kiEc1_NKUliE_clEi _ZZZ1fiEc_NKUlvE_clEvE1n _ZZZ1miENKUliE_clEiEc_NKUliE_clEi _ZZ1fiEc_1n _ZGVZ1fiEc_1n _ZZ1fiEc0_1n_0 _ZZ1fiEc0_N1S1gE_0v _ZZ1fiEc_ _ZZ1fiEcx_NKUliE_clEi | FileCheck %s
+
+CHECK: f(int)::{contract#1}::'lambda'(int)::operator()(int) const
+CHECK-NEXT: f(int)::{contract#2}::'lambda'(int)::operator()(int) const
+CHECK-NEXT: k(int)::{contract#3}::'lambda'(int)::operator()(int) const
+CHECK-NEXT: f(int)::{contract#1}::'lambda'()::operator()() const::n
+CHECK-NEXT: m(int)::'lambda'(int)::operator()(int) const::{contract#1}::'lambda'(int)::operator()(int) const
+CHECK-NEXT: f(int)::{contract#1}::n
+CHECK-NEXT: guard variable for f(int)::{contract#1}::n
+CHECK-NEXT: f(int)::{contract#2}::n
+CHECK-NEXT: f(int)::{contract#2}::S::g()
+CHECK-NEXT: _ZZ1fiEc_
+CHECK-NEXT: _ZZ1fiEcx_NKUliE_clEi

@@ -35,13 +35,16 @@ class LambdaCapture {
     Capture_ByCopy = 0x02,
 
     /// Flag used by the Capture class to distinguish between a capture
-    /// of '*this' and a capture of a VLA type.
-    Capture_This = 0x04
+    /// of '*this' and a capture of a VLA type when DeclAndBits's pointer is
+    /// null, or to indicate a variable capture across a contract boundary
+    /// when DeclAndBits's pointer is non-null.
+    Capture_This = 0x04,
+    Capture_AcrossContract = 0x04
   };
 
   // Decl could represent:
-  // - a VarDecl* that represents the variable that was captured or the
-  //   init-capture.
+  // - a VarDecl* (or ValueDecl*) that represents the variable that was
+  //   captured or the init-capture (with Capture_AcrossContract in bit 0x04).
   // - or, is a nullptr and Capture_This is set in Bits if this represents a
   //   capture of '*this' by value or reference.
   // - or, is a nullptr and Capture_This is not set in Bits if this represents
@@ -133,6 +136,21 @@ public:
   SourceLocation getEllipsisLoc() const {
     assert(isPackExpansion() && "No ellipsis location for a non-expansion");
     return EllipsisLoc;
+  }
+
+  bool isCapturedAcrossContract() const {
+    return capturesVariable() &&
+           (DeclAndBits.getInt() & Capture_AcrossContract);
+  }
+  void setCapturedAcrossContract(bool Value) {
+    assert(capturesVariable() &&
+           "CapturedAcrossContract only applies to variable captures");
+    unsigned Bits = DeclAndBits.getInt();
+    if (Value)
+      Bits |= Capture_AcrossContract;
+    else
+      Bits &= ~Capture_AcrossContract;
+    DeclAndBits.setInt(Bits);
   }
 };
 

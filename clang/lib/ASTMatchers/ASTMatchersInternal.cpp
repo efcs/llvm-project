@@ -518,7 +518,8 @@ static StringRef getNodeName(const RecordDecl &Node,
   llvm::raw_svector_ostream OS(Scratch);
 
   PrintingPolicy Copy(Node.getASTContext().getPrintingPolicy());
-  Copy.AnonymousTagLocations = false;
+  Copy.AnonymousTagNameStyle =
+      llvm::to_underlying(PrintingPolicy::AnonymousTagMode::Plain);
   Node.printName(OS, Copy);
 
   return OS.str();
@@ -1138,6 +1139,10 @@ const internal::VariadicDynCastAllOfMatcher<Stmt, OMPExecutableDirective>
     ompExecutableDirective;
 const internal::VariadicDynCastAllOfMatcher<Stmt, OMPTargetUpdateDirective>
     ompTargetUpdateDirective;
+const internal::VariadicDynCastAllOfMatcher<Stmt, OMPSplitDirective>
+    ompSplitDirective;
+const internal::VariadicDynCastAllOfMatcher<OMPClause, OMPCountsClause>
+    ompCountsClause;
 const internal::VariadicDynCastAllOfMatcher<OMPClause, OMPDefaultClause>
     ompDefaultClause;
 const internal::VariadicDynCastAllOfMatcher<OMPClause, OMPFromClause>
@@ -1145,6 +1150,12 @@ const internal::VariadicDynCastAllOfMatcher<OMPClause, OMPFromClause>
 const internal::VariadicDynCastAllOfMatcher<OMPClause, OMPToClause> ompToClause;
 const internal::VariadicDynCastAllOfMatcher<Decl, CXXDeductionGuideDecl>
     cxxDeductionGuideDecl;
+
+const internal::VariadicDynCastAllOfMatcher<Stmt, ContractStmt> contractStmt;
+const internal::VariadicDynCastAllOfMatcher<Decl, ContractResultBindingDecl>
+    contractResultBindingDecl;
+const internal::VariadicDynCastAllOfMatcher<Decl, ContractSpecifierDecl>
+    contractSpecifierDecl;
 
 } // end namespace ast_matchers
 } // end namespace clang

@@ -21,14 +21,16 @@
 #include "clang/AST/CXXInheritance.h"
 #include "clang/AST/CharUnits.h"
 #include "clang/AST/DeclTemplate.h"
-#include "clang/AST/EvaluatedExprVisitor.h"
 #include "clang/AST/RecordLayout.h"
 #include "clang/AST/StmtCXX.h"
 #include "clang/Basic/CodeGenOptions.h"
 #include "clang/CodeGen/CGFunctionInfo.h"
+#include "clang/CodeGenUtils/ClassUtils.h"
+#include "clang/CodeGenUtils/RecordLayoutUtils.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/Support/SaveAndRestore.h"
+#include "llvm/Transforms/Utils/ModuleUtils.h"
 #include "llvm/Transforms/Utils/SanitizerStats.h"
 #include <optional>
 
@@ -247,7 +249,7 @@ static Address ApplyNonVirtualAndVirtualOffset(
   if (!nonVirtualOffset.isZero()) {
     llvm::Type *OffsetType =
         (CGF.CGM.getTarget().getCXXABI().isItaniumFamily() &&
-         CGF.CGM.getItaniumVTableContext().isRelativeLayout())
+         CGF.CGM.getLangOpts().RelativeCXXABIVTables)
             ? CGF.Int32Ty
             : CGF.PtrDiffTy;
     baseOffset =
@@ -511,30 +513,7 @@ struct CallBaseDtor final : EHScopeStack::Cleanup {
   }
 };
 
-/// A visitor which checks whether an initializer uses 'this' in a
-/// way which requires the vtable to be properly set.
-struct DynamicThisUseChecker
-    : ConstEvaluatedExprVisitor<DynamicThisUseChecker> {
-  typedef ConstEvaluatedExprVisitor<DynamicThisUseChecker> super;
-
-  bool UsesThis;
-
-  DynamicThisUseChecker(const ASTContext &C) : super(C), UsesThis(false) {}
-
-  // Black-list all explicit and implicit references to 'this'.
-  //
-  // Do we need to worry about external references to 'this' derived
-  // from arbitrary code?  If so, then anything which runs arbitrary
-  // external code might potentially access the vtable.
-  void VisitCXXThisExpr(const CXXThisExpr *E) { UsesThis = true; }
-};
 } // end anonymous namespace
-
-static bool BaseInitializerUsesThis(ASTContext &C, const Expr *Init) {
-  DynamicThisUseChecker Checker(C);
-  Checker.Visit(Init);
-  return Checker.UsesThis;
-}
 
 static void EmitBaseInitializer(CodeGenFunction &CGF,
                                 const CXXRecordDecl *ClassDecl,
@@ -550,7 +529,8 @@ static void EmitBaseInitializer(CodeGenFunction &CGF,
   // If the initializer for the base (other than the constructor
   // itself) accesses 'this' in any way, we need to initialize the
   // vtables.
-  if (BaseInitializerUsesThis(CGF.getContext(), BaseInit->getInit()))
+  if (CodeGenUtils::baseInitializerUsesThis(CGF.getContext(),
+                                            BaseInit->getInit()))
     CGF.InitializeVTablePointers(ClassDecl);
 
   // We can pretend to be a complete class because it only matters for
@@ -568,23 +548,6 @@ static void EmitBaseInitializer(CodeGenFunction &CGF,
       !BaseClassDecl->hasTrivialDestructor())
     CGF.EHStack.pushCleanup<CallBaseDtor>(EHCleanup, BaseClassDecl,
                                           isBaseVirtual);
-}
-
-static bool isMemcpyEquivalentSpecialMember(const CXXMethodDecl *D) {
-  auto *CD = dyn_cast<CXXConstructorDecl>(D);
-  if (!(CD && CD->isCopyOrMoveConstructor()) &&
-      !D->isCopyAssignmentOperator() && !D->isMoveAssignmentOperator())
-    return false;
-
-  // We can emit a memcpy for a trivial copy or move constructor/assignment.
-  if (D->isTrivial() && !D->getParent()->mayInsertExtraPadding())
-    return true;
-
-  // We *must* emit a memcpy for a defaulted union copy or move op.
-  if (D->getParent()->isUnion() && D->isDefaulted())
-    return true;
-
-  return false;
 }
 
 static void EmitLValueForAnyFieldInitialization(CodeGenFunction &CGF,
@@ -641,7 +604,8 @@ static void EmitMemberInitializer(CodeGenFunction &CGF,
     QualType BaseElementTy = CGF.getContext().getBaseElementType(Array);
     CXXConstructExpr *CE = dyn_cast<CXXConstructExpr>(MemberInit->getInit());
     if (BaseElementTy.isPODType(CGF.getContext()) ||
-        (CE && isMemcpyEquivalentSpecialMember(CE->getConstructor()))) {
+        (CE && CE->getConstructor()->isMemcpyEquivalentSpecialMember(
+                   CGF.getContext()))) {
       unsigned SrcArgIndex =
           CGF.CGM.getCXXABI().getSrcArgforCopyCtor(Constructor, Args);
       llvm::Value *SrcPtr =
@@ -813,6 +777,47 @@ void CodeGenFunction::EmitAsanPrologueOrEpilogue(bool Prologue) {
   }
 }
 
+bool CodeGenFunction::completeDestructorRunsBody(
+    const CXXDestructorDecl *Dtor) {
+  if (isa_and_nonnull<CXXTryStmt>(Dtor->getBody()))
+    return true;
+  // Contracts: a destructor's postconditions are evaluated after every
+  // subobject, virtual bases included, is destroyed ([expr.call]); the
+  // base-object variant destroys no virtual base, so it cannot evaluate them
+  // for a complete object.  The complete-object variant then runs the body
+  // and evaluates the contract assertions itself.
+  return Dtor->getParent()->getNumVBases() &&
+         !Dtor->postconditions().empty();
+}
+
+bool CodeGenFunction::structorVariantDelegates() const {
+  // Only the function being generated; another function's contracts emitted
+  // here (a call-site check) are not affected.
+  if (!CurCodeDecl || CurCodeDecl != CurGD.getDecl())
+    return false;
+  // As EmitDestructorBody: the deleting variants call the complete one, and
+  // the complete one calls the base one unless the body is a
+  // function-try-block.
+  if (const auto *Dtor = dyn_cast<CXXDestructorDecl>(CurGD.getDecl())) {
+    switch (CurGD.getDtorType()) {
+    case Dtor_Deleting:
+    case Dtor_VectorDeleting:
+      return true;
+    case Dtor_Complete:
+      return !completeDestructorRunsBody(Dtor);
+    default:
+      return false;
+    }
+  }
+  // As EmitConstructorBody: the complete variant calls the base one when
+  // delegation is valid.
+  if (const auto *Ctor = dyn_cast<CXXConstructorDecl>(CurGD.getDecl()))
+    return CurGD.getCtorType() == Ctor_Complete &&
+           IsConstructorDelegationValid(Ctor) &&
+           CGM.getTarget().getCXXABI().hasConstructorVariants();
+  return false;
+}
+
 /// EmitConstructorBody - Emits the body of the current constructor.
 void CodeGenFunction::EmitConstructorBody(FunctionArgList &Args) {
   EmitAsanPrologueOrEpilogue(true);
@@ -852,6 +857,24 @@ void CodeGenFunction::EmitConstructorBody(FunctionArgList &Args) {
   // Emit the constructor prologue, i.e. the base and member
   // initializers.
   EmitCtorPrologue(Ctor, CtorType, Args);
+
+  // A union's copy or move constructor is otherwise replaced by a copy of the
+  // object representation at the call, which the AST does not model.  Once
+  // defaulted on a later declaration with contracts it is called, so that
+  // they are evaluated, and makes that copy itself, between its preconditions
+  // and its postconditions.
+  if (Ctor->getParent()->isUnion() && Ctor->isDefaulted() &&
+      Ctor->isCopyOrMoveConstructor() && Ctor->hasContractsInEffect()) {
+    const VarDecl *SrcVD =
+        Args[CGM.getCXXABI().getSrcArgforCopyCtor(Ctor, Args)];
+    QualType SrcTy = Ctor->getParamDecl(0)->getType().getNonReferenceType();
+    Address Src = makeNaturalAddressForPointer(
+        Builder.CreateLoad(GetAddrOfLocalVar(SrcVD)), SrcTy);
+    CanQualType DestTy = getContext().getCanonicalTagType(Ctor->getParent());
+    EmitAggregateCopyCtor(MakeAddrLValue(LoadCXXThisAddress(), DestTy),
+                          MakeAddrLValue(Src, SrcTy),
+                          AggValueSlot::DoesNotOverlap);
+  }
 
   // Emit the body of the statement.
   if (IsTryBody)
@@ -909,11 +932,16 @@ public:
     if (PointerAuthQualifier Q = F->getType().getPointerAuth();
         Q && Q.isAddressDiscriminated())
       return false;
+    // Non-trivially-copyable fields with pointer field protection need to be
+    // copied one by one.
+    if (!CGF.getContext().arePFPFieldsTriviallyCopyable(ClassDecl) &&
+        CGF.getContext().isPFPField(F))
+      return false;
     return true;
   }
 
   void addMemcpyableField(FieldDecl *F) {
-    if (isEmptyFieldForLayout(CGF.getContext(), F))
+    if (CodeGenUtils::isEmptyFieldForLayout(CGF.getContext(), F))
       return;
     if (!FirstField)
       addInitialField(F);
@@ -938,6 +966,12 @@ public:
     // Give the subclass a chance to bail out if it feels the memcpy isn't
     // worth it (e.g. Hasn't aggregated enough data).
     if (!FirstField) {
+      return;
+    }
+
+    // Unreachable, e.g. after a noreturn member copy; drop it like EmitStmt.
+    if (!CGF.HaveInsertPoint()) {
+      reset();
       return;
     }
 
@@ -1044,7 +1078,8 @@ private:
     CXXConstructExpr *CE = dyn_cast<CXXConstructExpr>(MemberInit->getInit());
 
     // Bail out on non-memcpyable, not-trivially-copyable members.
-    if (!(CE && isMemcpyEquivalentSpecialMember(CE->getConstructor())) &&
+    if (!(CE && CE->getConstructor()->isMemcpyEquivalentSpecialMember(
+                    CGF.getContext())) &&
         !(FieldType.isTriviallyCopyableType(CGF.getContext()) ||
           FieldType->isReferenceType()))
       return false;
@@ -1153,7 +1188,7 @@ private:
       return nullptr;
     } else if (CXXMemberCallExpr *MCE = dyn_cast<CXXMemberCallExpr>(S)) {
       CXXMethodDecl *MD = dyn_cast<CXXMethodDecl>(MCE->getCalleeDecl());
-      if (!(MD && isMemcpyEquivalentSpecialMember(MD)))
+      if (!(MD && MD->isMemcpyEquivalentSpecialMember(CGF.getContext())))
         return nullptr;
       MemberExpr *IOA = dyn_cast<MemberExpr>(MCE->getImplicitObjectArgument());
       if (!IOA)
@@ -1234,12 +1269,8 @@ public:
 
   void finish() { emitAggregatedStmts(); }
 };
-} // end anonymous namespace
 
-static bool isInitializerOfDynamicClass(const CXXCtorInitializer *BaseInit) {
-  const Type *BaseType = BaseInit->getBaseClass();
-  return BaseType->castAsCXXRecordDecl()->isDynamicClass();
-}
+} // end anonymous namespace
 
 /// EmitCtorPrologue - This routine generates necessary code to initialize
 /// base classes and non-static data members belonging to this constructor.
@@ -1299,7 +1330,7 @@ void CodeGenFunction::EmitCtorPrologue(const CXXConstructorDecl *CD,
       SaveAndRestore ThisRAII(CXXThisValue);
       if (CGM.getCodeGenOpts().StrictVTablePointers &&
           CGM.getCodeGenOpts().OptimizationLevel > 0 &&
-          isInitializerOfDynamicClass(Initializer))
+          CodeGenUtils::isInitializerOfDynamicClass(Initializer))
         CXXThisValue = Builder.CreateLaunderInvariantGroup(LoadCXXThis());
       EmitBaseInitializer(*this, ClassDecl, Initializer);
     }
@@ -1317,7 +1348,7 @@ void CodeGenFunction::EmitCtorPrologue(const CXXConstructorDecl *CD,
     SaveAndRestore ThisRAII(CXXThisValue);
     if (CGM.getCodeGenOpts().StrictVTablePointers &&
         CGM.getCodeGenOpts().OptimizationLevel > 0 &&
-        isInitializerOfDynamicClass(Initializer))
+        CodeGenUtils::isInitializerOfDynamicClass(Initializer))
       CXXThisValue = Builder.CreateLaunderInvariantGroup(LoadCXXThis());
     EmitBaseInitializer(*this, ClassDecl, Initializer);
   }
@@ -1335,87 +1366,6 @@ void CodeGenFunction::EmitCtorPrologue(const CXXConstructorDecl *CD,
   }
 
   CM.finish();
-}
-
-static bool FieldHasTrivialDestructorBody(ASTContext &Context,
-                                          const FieldDecl *Field);
-
-static bool
-HasTrivialDestructorBody(ASTContext &Context,
-                         const CXXRecordDecl *BaseClassDecl,
-                         const CXXRecordDecl *MostDerivedClassDecl) {
-  // If the destructor is trivial we don't have to check anything else.
-  if (BaseClassDecl->hasTrivialDestructor())
-    return true;
-
-  if (!BaseClassDecl->getDestructor()->hasTrivialBody())
-    return false;
-
-  // Check fields.
-  for (const auto *Field : BaseClassDecl->fields())
-    if (!FieldHasTrivialDestructorBody(Context, Field))
-      return false;
-
-  // Check non-virtual bases.
-  for (const auto &I : BaseClassDecl->bases()) {
-    if (I.isVirtual())
-      continue;
-
-    const auto *NonVirtualBase = I.getType()->castAsCXXRecordDecl();
-    if (!HasTrivialDestructorBody(Context, NonVirtualBase,
-                                  MostDerivedClassDecl))
-      return false;
-  }
-
-  if (BaseClassDecl == MostDerivedClassDecl) {
-    // Check virtual bases.
-    for (const auto &I : BaseClassDecl->vbases()) {
-      const auto *VirtualBase = I.getType()->castAsCXXRecordDecl();
-      if (!HasTrivialDestructorBody(Context, VirtualBase, MostDerivedClassDecl))
-        return false;
-    }
-  }
-
-  return true;
-}
-
-static bool FieldHasTrivialDestructorBody(ASTContext &Context,
-                                          const FieldDecl *Field) {
-  QualType FieldBaseElementType = Context.getBaseElementType(Field->getType());
-
-  auto *FieldClassDecl = FieldBaseElementType->getAsCXXRecordDecl();
-  if (!FieldClassDecl)
-    return true;
-
-  // The destructor for an implicit anonymous union member is never invoked.
-  if (FieldClassDecl->isUnion() && FieldClassDecl->isAnonymousStructOrUnion())
-    return true;
-
-  return HasTrivialDestructorBody(Context, FieldClassDecl, FieldClassDecl);
-}
-
-/// CanSkipVTablePointerInitialization - Check whether we need to initialize
-/// any vtable pointers before calling this destructor.
-static bool CanSkipVTablePointerInitialization(CodeGenFunction &CGF,
-                                               const CXXDestructorDecl *Dtor) {
-  const CXXRecordDecl *ClassDecl = Dtor->getParent();
-  if (!ClassDecl->isDynamicClass())
-    return true;
-
-  // For a final class, the vtable pointer is known to already point to the
-  // class's vtable.
-  if (ClassDecl->isEffectivelyFinal())
-    return true;
-
-  if (!Dtor->hasTrivialBody())
-    return false;
-
-  // Check the fields.
-  for (const auto *Field : ClassDecl->fields())
-    if (!FieldHasTrivialDestructorBody(CGF.getContext(), Field))
-      return false;
-
-  return true;
 }
 
 static void EmitConditionalArrayDtorCall(const CXXDestructorDecl *DD,
@@ -1501,17 +1451,23 @@ static void EmitConditionalArrayDtorCall(const CXXDestructorDecl *DD,
       CGF.EmitBranchThroughCleanup(CGF.ReturnBlock);
 
       CGF.EmitBlock(GlobDelete);
+      // Use __global_delete wrapper instead of directly calling
+      // ::operator delete to match MSVC's behavior. See the doc comment on
+      // getOrCreateMSVCGlobalDeleteWrapper for details.
+      llvm::Constant *GlobalDeleteWrapper =
+          CGF.CGM.getOrCreateMSVCGlobalDeleteWrapper(
+              Dtor->getGlobalArrayOperatorDelete());
+      // For dllexport classes, emit forwarding bodies since the dtor is
+      // exported and another TU may not provide the forwarding body.
+      if (Dtor->hasAttr<DLLExportAttr>())
+        CGF.CGM.noteDirectGlobalDelete();
       CGF.EmitDeleteCall(Dtor->getGlobalArrayOperatorDelete(), allocatedPtr,
                          CGF.getContext().getCanonicalTagType(ClassDecl),
-                         numElements, cookieSize);
+                         numElements, cookieSize, GlobalDeleteWrapper);
     }
   } else {
     // No operators delete[] were found, so emit a trap.
-    llvm::CallInst *TrapCall = CGF.EmitTrapCall(llvm::Intrinsic::trap);
-    TrapCall->setDoesNotReturn();
-    TrapCall->setDoesNotThrow();
-    CGF.Builder.CreateUnreachable();
-    CGF.Builder.ClearInsertionPoint();
+    CGF.EmitTrapCallAndMakeUnreachable();
   }
 
   CGF.EmitBranchThroughCleanup(CGF.ReturnBlock);
@@ -1529,11 +1485,7 @@ void CodeGenFunction::EmitDestructorBody(FunctionArgList &Args) {
   // in fact emit references to them from other compilations, so emit them
   // as functions containing a trap instruction.
   if (DtorType != Dtor_Base && Dtor->getParent()->isAbstract()) {
-    llvm::CallInst *TrapCall = EmitTrapCall(llvm::Intrinsic::trap);
-    TrapCall->setDoesNotReturn();
-    TrapCall->setDoesNotThrow();
-    Builder.CreateUnreachable();
-    Builder.ClearInsertionPoint();
+    EmitTrapCallAndMakeUnreachable();
     return;
   }
 
@@ -1563,6 +1515,19 @@ void CodeGenFunction::EmitDestructorBody(FunctionArgList &Args) {
   // If the body is a function-try-block, enter the try before
   // anything else.
   bool isTryBody = isa_and_nonnull<CXXTryStmt>(Body);
+  // Contracts: a function-try-block does not cover the preconditions
+  // ([expr.call]: they precede the function body), so they are evaluated
+  // here, ahead of it, with the vtable pointers and the subobjects' EH
+  // cleanups the body's own come too late to provide (as below).
+  if (isTryBody && !structorVariantDelegates() &&
+      !Dtor->preconditions().empty()) {
+    RunCleanupsScope PreconditionScope(*this);
+    pushSubobjectEHCleanups(Dtor->getParent(), DtorType == Dtor_Complete);
+    if (!CodeGenUtils::canSkipVTablePointerInitialization(getContext(), Dtor))
+      InitializeVTablePointers(Dtor->getParent());
+    EmitDestructorPreconditions(Dtor);
+    PreconditionScope.ForceCleanup();
+  }
   if (isTryBody)
     EnterCXXTryStmt(*cast<CXXTryStmt>(Body), true);
   EmitAsanPrologueOrEpilogue(false);
@@ -1592,7 +1557,10 @@ void CodeGenFunction::EmitDestructorBody(FunctionArgList &Args) {
     // Enter the cleanup scopes for virtual bases.
     EnterDtorCleanups(Dtor, Dtor_Complete);
 
-    if (!isTryBody) {
+    // (Not initialized here: the case below is entered by a fallthrough.)
+    bool DelegateToBase;
+    DelegateToBase = !completeDestructorRunsBody(Dtor);
+    if (DelegateToBase) {
       QualType ThisTy = Dtor->getFunctionObjectParameterType();
       EmitCXXDestructorCall(Dtor, Dtor_Base, /*ForVirtualBase=*/false,
                             /*Delegating=*/false, LoadCXXThisAddress(), ThisTy);
@@ -1609,7 +1577,7 @@ void CodeGenFunction::EmitDestructorBody(FunctionArgList &Args) {
     EnterDtorCleanups(Dtor, Dtor_Base);
 
     // Initialize the vtable pointers before entering the body.
-    if (!CanSkipVTablePointerInitialization(*this, Dtor)) {
+    if (!CodeGenUtils::canSkipVTablePointerInitialization(getContext(), Dtor)) {
       // Insert the llvm.launder.invariant.group intrinsic before initializing
       // the vptrs to cancel any previous assumptions we might have made.
       if (CGM.getCodeGenOpts().StrictVTablePointers &&
@@ -1617,6 +1585,12 @@ void CodeGenFunction::EmitDestructorBody(FunctionArgList &Args) {
         CXXThisValue = Builder.CreateLaunderInvariantGroup(LoadCXXThis());
       InitializeVTablePointers(Dtor->getParent());
     }
+
+    // Contracts: the preconditions see the class's own final overriders
+    // ([class.cdtor]), and a violation handler exiting via an exception
+    // destroys the subobjects ([except.ctor]) through the cleanups above.
+    if (!isTryBody)
+      EmitDestructorPreconditions(Dtor);
 
     if (isTryBody)
       EmitStmt(cast<CXXTryStmt>(Body)->getTryBlock());
@@ -1626,11 +1600,6 @@ void CodeGenFunction::EmitDestructorBody(FunctionArgList &Args) {
       assert(Dtor->isImplicit() && "bodyless dtor not implicit");
       // nothing to do besides what's in the epilogue
     }
-    // -fapple-kext must inline any call to this dtor into
-    // the caller's body.
-    if (getLangOpts().AppleKext)
-      CurFn->addFnAttr(llvm::Attribute::AlwaysInline);
-
     break;
   }
 
@@ -1730,9 +1699,12 @@ void EmitConditionalDtorDeleteCall(CodeGenFunction &CGF,
   CGF.Builder.CreateCondBr(ShouldCallDelete, continueBB, callDeleteBB);
 
   CGF.EmitBlock(callDeleteBB);
-  auto EmitDeleteAndGoToEnd = [&](const FunctionDecl *DeleteOp) {
+  auto EmitDeleteAndGoToEnd = [&](const FunctionDecl *DeleteOp,
+                                  llvm::Constant *CalleeOverride = nullptr) {
     CGF.EmitDeleteCall(DeleteOp, LoadThisForDtorDelete(CGF, Dtor),
-                       Context.getCanonicalTagType(ClassDecl));
+                       Context.getCanonicalTagType(ClassDecl),
+                       /*NumElements=*/nullptr, /*CookieSize=*/CharUnits(),
+                       CalleeOverride);
     if (ReturnAfterDelete)
       CGF.EmitBranchThroughCleanup(CGF.ReturnBlock);
     else
@@ -1756,7 +1728,16 @@ void EmitConditionalDtorDeleteCall(CodeGenFunction &CGF,
     CGF.Builder.CreateCondBr(ShouldCallGlobDelete, ClassDelete, GlobDelete);
     CGF.EmitBlock(GlobDelete);
 
-    EmitDeleteAndGoToEnd(GlobOD);
+    // Use __global_delete wrapper instead of directly calling
+    // ::operator delete to match MSVC's behavior. See the doc comment on
+    // getOrCreateMSVCGlobalDeleteWrapper for details.
+    llvm::Constant *GlobalDeleteWrapper =
+        CGF.CGM.getOrCreateMSVCGlobalDeleteWrapper(GlobOD);
+    // For dllexport classes, emit forwarding bodies since the dtor is
+    // exported and another TU may not provide the forwarding body.
+    if (Dtor->hasAttr<DLLExportAttr>())
+      CGF.CGM.noteDirectGlobalDelete();
+    EmitDeleteAndGoToEnd(GlobOD, GlobalDeleteWrapper);
     CGF.EmitBlock(ClassDelete);
   }
   EmitDeleteAndGoToEnd(OD);
@@ -1805,7 +1786,7 @@ public:
 
 class DeclAsInlineDebugLocation {
   CGDebugInfo *DI;
-  llvm::MDNode *InlinedAt;
+  llvm::DILocation *InlinedAt;
   std::optional<ApplyDebugLocation> Location;
 
 public:
@@ -1964,10 +1945,10 @@ public:
                              const CXXDestructorDecl *DD)
       : Context(Context), EHStack(EHStack), DD(DD), StartIndex(std::nullopt) {}
   void PushCleanupForField(const FieldDecl *Field) {
-    if (isEmptyFieldForLayout(Context, Field))
+    if (CodeGenUtils::isEmptyFieldForLayout(Context, Field))
       return;
     unsigned FieldIndex = Field->getFieldIndex();
-    if (FieldHasTrivialDestructorBody(Context, Field)) {
+    if (CodeGenUtils::fieldHasTrivialDestructorBody(Context, Field)) {
       if (!StartIndex)
         StartIndex = FieldIndex;
     } else if (StartIndex) {
@@ -2157,7 +2138,7 @@ void CodeGenFunction::EmitCXXAggrConstructorCall(
   // because of GCC extensions that permit zero-length arrays.  There
   // are probably legitimate places where we could assume that this
   // doesn't happen, but it's not clear that it's worth it.
-  llvm::BranchInst *zeroCheckBranch = nullptr;
+  llvm::CondBrInst *zeroCheckBranch = nullptr;
 
   // Optimize for a constant count.
   llvm::ConstantInt *constantCount = dyn_cast<llvm::ConstantInt>(numElements);
@@ -2287,11 +2268,11 @@ void CodeGenFunction::EmitCXXConstructorCall(
   // If this is a trivial constructor, emit a memcpy now before we lose
   // the alignment information on the argument.
   // FIXME: It would be better to preserve alignment information into CallArg.
-  if (isMemcpyEquivalentSpecialMember(D)) {
+  if (D->isMemcpyEquivalentSpecialMember(getContext())) {
     assert(E->getNumArgs() == 1 && "unexpected argcount for trivial ctor");
 
     const Expr *Arg = E->getArg(0);
-    LValue Src = EmitLValue(Arg);
+    LValue Src = EmitCheckedLValue(Arg, TCK_Load);
     CanQualType DestTy = getContext().getCanonicalTagType(D->getParent());
     LValue Dest = MakeAddrLValue(This, DestTy);
     EmitAggregateCopyCtor(Dest, Src, ThisAVS.mayOverlap());
@@ -2325,8 +2306,8 @@ static bool canEmitDelegateCallArgs(CodeGenFunction &CGF,
         return false;
 
     // Likewise if they're inalloca.
-    const CGFunctionInfo &Info =
-        CGF.CGM.getTypes().arrangeCXXConstructorCall(Args, Ctor, Type, 0, 0);
+    const CGFunctionInfo &Info = CGF.CGM.getTypes().arrangeCXXConstructorCall(
+        Args, Ctor, Type, 0, 0, CGF.getCurrentFunctionDecl());
     if (Info.usesInAlloca())
       return false;
   }
@@ -2355,7 +2336,7 @@ void CodeGenFunction::EmitCXXConstructorCall(
   // If this is a trivial constructor, just emit what's needed. If this is a
   // union copy constructor, we must emit a memcpy, because the AST does not
   // model that copy.
-  if (isMemcpyEquivalentSpecialMember(D)) {
+  if (D->isMemcpyEquivalentSpecialMember(getContext())) {
     assert(Args.size() == 2 && "unexpected argcount for trivial ctor");
     QualType SrcTy = D->getParamDecl(0)->getType().getNonReferenceType();
     Address Src = makeNaturalAddressForPointer(
@@ -2386,7 +2367,8 @@ void CodeGenFunction::EmitCXXConstructorCall(
   // Emit the call.
   llvm::Constant *CalleePtr = CGM.getAddrOfCXXStructor(GlobalDecl(D, Type));
   const CGFunctionInfo &Info = CGM.getTypes().arrangeCXXConstructorCall(
-      Args, D, Type, ExtraArgs.Prefix, ExtraArgs.Suffix, PassPrototypeArgs);
+      Args, D, Type, ExtraArgs.Prefix, ExtraArgs.Suffix,
+      getCurrentFunctionDecl(), PassPrototypeArgs);
   CGCallee Callee = CGCallee::forDirect(CalleePtr, GlobalDecl(D, Type));
   EmitCall(Info, Callee, ReturnValueSlot(), Args, CallOrInvoke, false, Loc);
 
@@ -2639,6 +2621,62 @@ void CodeGenFunction::EmitDelegatingCXXConstructorCall(
     EHStack.pushCleanup<CallDelegatingCtorDtor>(
         EHCleanup, ClassDecl->getDestructor(), ThisPtr, Type);
   }
+}
+
+void CodeGenFunction::EmitDestructorPreconditions(
+    const CXXDestructorDecl *Dtor) {
+  if (!Dtor->hasContractsInEffect() || structorVariantDelegates())
+    return;
+  for (ContractStmt *CS : Dtor->preconditions())
+    EmitStmt(CS);
+}
+
+void CodeGenFunction::pushSubobjectEHCleanups(const CXXRecordDecl *RD,
+                                              bool ForCompleteObject) {
+  // As EnterDtorCleanups, EH-only and without the sanitizer poisoning.
+  if (!getLangOpts().Exceptions || RD->isUnion())
+    return;
+  if (ForCompleteObject)
+    for (const CXXBaseSpecifier &Base : RD->vbases()) {
+      const auto *BaseDecl = Base.getType()->castAsCXXRecordDecl();
+      if (!BaseDecl->hasTrivialDestructor())
+        EHStack.pushCleanup<CallBaseDtor>(EHCleanup, BaseDecl,
+                                          /*BaseIsVirtual=*/true);
+    }
+  for (const CXXBaseSpecifier &Base : RD->bases()) {
+    if (Base.isVirtual())
+      continue;
+    const auto *BaseDecl = Base.getType()->castAsCXXRecordDecl();
+    if (!BaseDecl->hasTrivialDestructor())
+      EHStack.pushCleanup<CallBaseDtor>(EHCleanup, BaseDecl,
+                                        /*BaseIsVirtual=*/false);
+  }
+  for (const FieldDecl *Field : RD->fields()) {
+    QualType::DestructionKind DtorKind = Field->getType().isDestructedType();
+    if (!DtorKind || !needsEHCleanup(DtorKind))
+      continue;
+    // Anonymous union members do not have their destructors called.
+    const RecordType *RT = Field->getType()->getAsUnionType();
+    if (RT && RT->getDecl()->isAnonymousStructOrUnion())
+      continue;
+    EHStack.pushCleanup<DestroyField>(EHCleanup, Field, getDestroyer(DtorKind),
+                                      /*useEHCleanupForArray=*/true);
+  }
+}
+
+void CodeGenFunction::pushConstructorPostconditionEHCleanups(
+    const CXXConstructorDecl *Ctor, CXXCtorType Type) {
+  const CXXRecordDecl *RD = Ctor->getParent();
+  if (!Ctor->isDelegatingConstructor()) {
+    pushSubobjectEHCleanups(RD, Type == Ctor_Complete);
+    return;
+  }
+  // As EmitDelegatingCXXConstructorCall: the target constructor completed the
+  // object, so its destructor is invoked ([except.ctor]).
+  if (getLangOpts().Exceptions && !RD->hasTrivialDestructor())
+    EHStack.pushCleanup<CallDelegatingCtorDtor>(
+        EHCleanup, RD->getDestructor(), LoadCXXThisAddress(),
+        Type == Ctor_Complete ? Dtor_Complete : Dtor_Base);
 }
 
 void CodeGenFunction::EmitCXXDestructorCall(const CXXDestructorDecl *DD,
@@ -3016,37 +3054,47 @@ void CodeGenFunction::EmitVTablePtrCheck(const CXXRecordDecl *RD,
       !CGM.HasHiddenLTOVisibility(RD))
     return;
 
-  auto [M, SSK] = SanitizerInfoFromCFICheckKind(TCK);
-
-  std::string TypeName = RD->getQualifiedNameAsString();
+  auto [M, _] = SanitizerInfoFromCFICheckKind(TCK);
   if (getContext().getNoSanitizeList().containsType(
-          SanitizerMask::bitPosToMask(M), TypeName))
+          SanitizerMask::bitPosToMask(M), RD->getQualifiedNameAsString()))
     return;
-
-  EmitSanitizerStatReport(SSK);
 
   CanQualType T = CGM.getContext().getCanonicalTagType(RD);
   llvm::Metadata *MD = CGM.CreateMetadataIdentifierForType(T);
   llvm::Value *TypeId = llvm::MetadataAsValue::get(getLLVMContext(), MD);
-
   llvm::Value *TypeTest = Builder.CreateCall(
       CGM.getIntrinsic(llvm::Intrinsic::type_test), {VTable, TypeId});
 
-  llvm::Constant *StaticData[] = {
-      llvm::ConstantInt::get(Int8Ty, TCK),
-      EmitCheckSourceLocation(Loc),
-      EmitCheckTypeDescriptor(T),
-  };
+  EmitVTableCheck(TCK, T, MD, VTable, TypeTest, Loc,
+                  CGM.getCodeGenOpts().SanitizeCfiCrossDso);
+}
 
-  auto CrossDsoTypeId = CGM.CreateCrossDsoCfiTypeId(MD);
-  if (CGM.getCodeGenOpts().SanitizeCfiCrossDso && CrossDsoTypeId) {
-    EmitCfiSlowPathCheck(M, TypeTest, CrossDsoTypeId, VTable, StaticData);
+void CodeGenFunction::EmitVTableCheck(CFITypeCheckKind TCK, CanQualType T,
+                                      llvm::Metadata *MD, llvm::Value *VTable,
+                                      llvm::Value *TypeTest, SourceLocation Loc,
+                                      bool UseCrossDsoSlowPath) {
+  assert(IsSanitizerScope);
+  auto [M, SSK] = SanitizerInfoFromCFICheckKind(TCK);
+  EmitSanitizerStatReport(SSK);
+
+  llvm::ConstantInt *CrossDsoTypeId =
+      UseCrossDsoSlowPath ? CGM.CreateCrossDsoCfiTypeId(MD) : nullptr;
+  if (!CrossDsoTypeId && (CGM.getCodeGenOpts().SanitizeTrap.has(M) ||
+                          CGM.getCodeGenOpts().SanitizeMinimalRuntime)) {
+    EmitCheck(std::make_pair(TypeTest, M), SanitizerHandler::CFICheckFail, {},
+              {});
     return;
   }
 
   if (CGM.getCodeGenOpts().SanitizeTrap.has(M)) {
-    bool NoMerge = !CGM.getCodeGenOpts().SanitizeMergeHandlers.has(M);
-    EmitTrapCheck(TypeTest, SanitizerHandler::CFICheckFail, NoMerge);
+    EmitCfiSlowPathCheck(M, TypeTest, CrossDsoTypeId, VTable, {});
+    return;
+  }
+
+  auto StaticData = EmitCFICheckFailStaticArgs(TCK, Loc, T);
+
+  if (CrossDsoTypeId) {
+    EmitCfiSlowPathCheck(M, TypeTest, CrossDsoTypeId, VTable, StaticData);
     return;
   }
 
@@ -3059,53 +3107,58 @@ void CodeGenFunction::EmitVTablePtrCheck(const CXXRecordDecl *RD,
             StaticData, {VTable, ValidVtable});
 }
 
+static std::pair<const CXXRecordDecl *, bool>
+getCFIVCallTarget(const CodeGenFunction &CGF, const CXXRecordDecl *RD) {
+  if (!CGF.SanOpts.has(SanitizerKind::CFIVCall))
+    return {RD, false};
+  if (!CGF.SanOpts.has(SanitizerKind::CFICastStrict))
+    RD = LeastDerivedClassWithSameLayout(RD);
+  bool ShouldEmitCFICheck = !CGF.getContext().getNoSanitizeList().containsType(
+      SanitizerKind::CFIVCall, RD->getQualifiedNameAsString());
+  return {RD, ShouldEmitCFICheck};
+}
+
 bool CodeGenFunction::ShouldEmitVTableTypeCheckedLoad(const CXXRecordDecl *RD) {
-  if ((!CGM.getCodeGenOpts().WholeProgramVTables ||
-       !CGM.HasHiddenLTOVisibility(RD)) &&
-      !CGM.getCodeGenOpts().DevirtualizeSpeculatively)
+  if (!CGM.getCodeGenOpts().WholeProgramVTables)
     return false;
 
-  if (CGM.getCodeGenOpts().VirtualFunctionElimination)
-    return true;
-
-  if (!SanOpts.has(SanitizerKind::CFIVCall) ||
-      !CGM.getCodeGenOpts().SanitizeTrap.has(SanitizerKind::CFIVCall))
+  auto [TargetRD, ShouldEmitCFICheck] = getCFIVCallTarget(*this, RD);
+  if (!CGM.HasHiddenLTOVisibility(TargetRD))
     return false;
 
-  std::string TypeName = RD->getQualifiedNameAsString();
-  return !getContext().getNoSanitizeList().containsType(SanitizerKind::CFIVCall,
-                                                        TypeName);
+  // GlobalDCE's virtual function elimination only treats vtable slots as live
+  // if they are loaded via llvm.type.checked.load, so it must always be used.
+  return CGM.getCodeGenOpts().VirtualFunctionElimination || ShouldEmitCFICheck;
 }
 
 llvm::Value *CodeGenFunction::EmitVTableTypeCheckedLoad(
     const CXXRecordDecl *RD, llvm::Value *VTable, llvm::Type *VTableTy,
-    uint64_t VTableByteOffset) {
-  auto CheckOrdinal = SanitizerKind::SO_CFIVCall;
-  auto CheckHandler = SanitizerHandler::CFICheckFail;
-  SanitizerDebugLocation SanScope(this, {CheckOrdinal}, CheckHandler);
+    uint64_t VTableByteOffset, SourceLocation Loc) {
+  auto [TargetRD, ShouldEmitCFICheck] = getCFIVCallTarget(*this, RD);
 
-  EmitSanitizerStatReport(llvm::SanStat_CFI_VCall);
-
-  CanQualType T = CGM.getContext().getCanonicalTagType(RD);
+  CanQualType T = CGM.getContext().getCanonicalTagType(TargetRD);
   llvm::Metadata *MD = CGM.CreateMetadataIdentifierForType(T);
   llvm::Value *TypeId = llvm::MetadataAsValue::get(CGM.getLLVMContext(), MD);
-
-  auto CheckedLoadIntrinsic = CGM.getVTables().useRelativeLayout()
+  auto CheckedLoadIntrinsic = CGM.getLangOpts().RelativeCXXABIVTables
                                   ? llvm::Intrinsic::type_checked_load_relative
                                   : llvm::Intrinsic::type_checked_load;
+
+  std::optional<SanitizerDebugLocation> SanScope;
+  if (ShouldEmitCFICheck) {
+    SanScope.emplace(this, SanitizerKind::SO_CFIVCall,
+                     SanitizerHandler::CFICheckFail);
+  }
   llvm::Value *CheckedLoad = Builder.CreateCall(
       CGM.getIntrinsic(CheckedLoadIntrinsic),
       {VTable, llvm::ConstantInt::get(Int32Ty, VTableByteOffset), TypeId});
-
-  llvm::Value *CheckResult = Builder.CreateExtractValue(CheckedLoad, 1);
-
-  std::string TypeName = RD->getQualifiedNameAsString();
-  if (SanOpts.has(SanitizerKind::CFIVCall) &&
-      !getContext().getNoSanitizeList().containsType(SanitizerKind::CFIVCall,
-                                                     TypeName)) {
-    EmitCheck(std::make_pair(CheckResult, CheckOrdinal), CheckHandler, {}, {});
+  if (ShouldEmitCFICheck) {
+    llvm::Value *CheckResult = Builder.CreateExtractValue(CheckedLoad, 1);
+    bool UseCrossDsoSlowPath =
+        CGM.getCodeGenOpts().SanitizeCfiCrossDso &&
+        !CGM.getCodeGenOpts().SanitizeTrap.has(SanitizerKind::CFIVCall);
+    EmitVTableCheck(CFITCK_VCall, T, MD, VTable, CheckResult, Loc,
+                    UseCrossDsoSlowPath);
   }
-
   return Builder.CreateBitCast(Builder.CreateExtractValue(CheckedLoad, 0),
                                VTableTy);
 }
@@ -3199,7 +3252,7 @@ void CodeGenFunction::EmitLambdaStaticInvokeBody(const CXXMethodDecl *MD) {
 
   CanQualType LambdaType = getContext().getCanonicalTagType(Lambda);
   CanQualType ThisType = getContext().getPointerType(LambdaType);
-  Address ThisPtr = CreateMemTemp(LambdaType, "unused.capture");
+  Address ThisPtr = CreateMemTempWithoutCast(LambdaType, "unused.capture");
   CallArgs.add(RValue::get(ThisPtr.emitRawPointer(*this)), ThisType);
 
   EmitLambdaDelegatingInvokeBody(MD, CallArgs);
@@ -3220,9 +3273,9 @@ void CodeGenFunction::EmitLambdaDelegatingInvokeBody(const CXXMethodDecl *MD,
     const TemplateArgumentList *TAL = MD->getTemplateSpecializationArgs();
     FunctionTemplateDecl *CallOpTemplate =
         CallOp->getDescribedFunctionTemplate();
-    void *InsertPos = nullptr;
+    llvm::FoldingSetInsertToken InsertToken;
     FunctionDecl *CorrespondingCallOpSpecialization =
-        CallOpTemplate->findSpecialization(TAL->asArray(), InsertPos);
+        CallOpTemplate->findSpecialization(TAL->asArray(), InsertToken);
     assert(CorrespondingCallOpSpecialization);
     CallOp = cast<CXXMethodDecl>(CorrespondingCallOpSpecialization);
   }
@@ -3274,7 +3327,7 @@ void CodeGenFunction::EmitLambdaInAllocaImplFn(
     ArgTypes.push_back(I->type);
   *ImplFnInfo = &CGM.getTypes().arrangeLLVMFunctionInfo(
       FnInfo.getReturnType(), FnInfoOpts::IsDelegateCall, ArgTypes,
-      FnInfo.getExtInfo(), {}, FnInfo.getRequiredArgs());
+      FnInfo.getExtInfo(), {}, FnInfo.getRequiredArgs(), CallOp);
 
   // Create mangled name as if this was a method named __impl. If for some
   // reason the name doesn't look as expected then just tack __impl to the
@@ -3296,9 +3349,8 @@ void CodeGenFunction::EmitLambdaInAllocaImplFn(
     CGM.SetInternalFunctionAttributes(CallOp, Fn, **ImplFnInfo);
 
     const GlobalDecl &GD = GlobalDecl(CallOp);
-    const auto *D = cast<FunctionDecl>(GD.getDecl());
     CodeGenFunction(CGM).GenerateCode(GD, Fn, **ImplFnInfo);
-    CGM.SetLLVMFunctionAttributesForDefinition(D, Fn);
+    CGM.SetLLVMFunctionAttributesForDefinition(GD, Fn);
   }
   *ImplFn = Fn;
 }

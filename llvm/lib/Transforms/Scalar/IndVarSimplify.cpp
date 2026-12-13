@@ -24,6 +24,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Scalar/IndVarSimplify.h"
+#include "ScalarOptions.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
@@ -53,7 +54,6 @@
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/Instructions.h"
-#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/PatternMatch.h"
@@ -63,7 +63,6 @@
 #include "llvm/IR/Value.h"
 #include "llvm/IR/ValueHandle.h"
 #include "llvm/Support/Casting.h"
-#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
@@ -83,52 +82,16 @@ using namespace SCEVPatternMatch;
 
 #define DEBUG_TYPE "indvars"
 
-STATISTIC(NumWidened, "Number of indvars widened");
-STATISTIC(NumReplaced, "Number of exit values replaced");
-STATISTIC(NumLFTR, "Number of loop exit tests replaced");
-STATISTIC(NumElimExt, "Number of IV sign/zero extends eliminated");
-STATISTIC(NumElimIV, "Number of congruent IVs eliminated");
-
-static cl::opt<ReplaceExitVal> ReplaceExitValue(
-    "replexitval", cl::Hidden, cl::init(OnlyCheapRepl),
-    cl::desc("Choose the strategy to replace exit value in IndVarSimplify"),
-    cl::values(
-        clEnumValN(NeverRepl, "never", "never replace exit value"),
-        clEnumValN(OnlyCheapRepl, "cheap",
-                   "only replace exit value when the cost is cheap"),
-        clEnumValN(
-            UnusedIndVarInLoop, "unusedindvarinloop",
-            "only replace exit value when it is an unused "
-            "induction variable in the loop and has cheap replacement cost"),
-        clEnumValN(NoHardUse, "noharduse",
-                   "only replace exit values when loop def likely dead"),
-        clEnumValN(AlwaysRepl, "always",
-                   "always replace exit value whenever possible")));
-
-static cl::opt<bool> UsePostIncrementRanges(
-    "indvars-post-increment-ranges", cl::Hidden,
-    cl::desc("Use post increment control-dependent ranges in IndVarSimplify"),
-    cl::init(true));
-
-static cl::opt<bool>
-    DisableLFTR("disable-lftr", cl::Hidden, cl::init(false),
-                cl::desc("Disable Linear Function Test Replace optimization"));
-
-static cl::opt<bool>
-    LoopPredication("indvars-predicate-loops", cl::Hidden, cl::init(true),
-                    cl::desc("Predicate conditions in read only loops"));
-
-static cl::opt<bool> LoopPredicationTraps(
-    "indvars-predicate-loop-traps", cl::Hidden, cl::init(true),
-    cl::desc("Predicate conditions that trap in loops with only local writes"));
-
-static cl::opt<bool>
-    AllowIVWidening("indvars-widen-indvars", cl::Hidden, cl::init(true),
-                    cl::desc("Allow widening of indvars to eliminate s/zext"));
+STATISTIC(NumWidened     , "Number of indvars widened");
+STATISTIC(NumReplaced    , "Number of exit values replaced");
+STATISTIC(NumLFTR        , "Number of loop exit tests replaced");
+STATISTIC(NumElimExt     , "Number of IV sign/zero extends eliminated");
+STATISTIC(NumElimIV      , "Number of congruent IVs eliminated");
 
 namespace {
 
 class IndVarSimplify {
+  const ScalarOptions &Opts;
   LoopInfo *LI;
   ScalarEvolution *SE;
   DominatorTree *DT;
@@ -159,16 +122,17 @@ class IndVarSimplify {
   bool rewriteFirstIterationLoopExitValues(Loop *L);
 
   bool linearFunctionTestReplace(Loop *L, BasicBlock *ExitingBB,
-                                 const SCEV *ExitCount, PHINode *IndVar,
-                                 SCEVExpander &Rewriter);
+                                 const SCEV *ExitCount,
+                                 PHINode *IndVar, SCEVExpander &Rewriter);
 
   bool sinkUnusedInvariants(Loop *L);
 
 public:
-  IndVarSimplify(LoopInfo *LI, ScalarEvolution *SE, DominatorTree *DT,
-                 const DataLayout &DL, TargetLibraryInfo *TLI,
-                 TargetTransformInfo *TTI, MemorySSA *MSSA, bool WidenIndVars)
-      : LI(LI), SE(SE), DT(DT), DL(DL), TLI(TLI), TTI(TTI),
+  IndVarSimplify(const ScalarOptions &Opts, LoopInfo *LI, ScalarEvolution *SE,
+                 DominatorTree *DT, const DataLayout &DL,
+                 TargetLibraryInfo *TLI, TargetTransformInfo *TTI,
+                 MemorySSA *MSSA, bool WidenIndVars)
+      : Opts(Opts), LI(LI), SE(SE), DT(DT), DL(DL), TLI(TLI), TTI(TTI),
         WidenIndVars(WidenIndVars) {
     if (MSSA)
       MSSAU = std::make_unique<MemorySSAUpdater>(MSSA);
@@ -216,12 +180,13 @@ struct FloatingPointIV {
   APFloat IncrValue;
   APFloat ExitValue;
   FCmpInst *Compare;
-  BinaryOperator *Add;
+  bool ExitsOnTrue;
 
   FloatingPointIV(APFloat Init, APFloat Incr, APFloat Exit, FCmpInst *Compare,
-                  BinaryOperator *Add)
+                  bool ExitsOnTrue)
       : InitValue(std::move(Init)), IncrValue(std::move(Incr)),
-        ExitValue(std::move(Exit)), Compare(Compare), Add(Add) {}
+        ExitValue(std::move(Exit)), Compare(Compare), ExitsOnTrue(ExitsOnTrue) {
+  }
 };
 
 /// Represents the integer values for a converted IV.
@@ -258,11 +223,14 @@ static CmpInst::Predicate getIntegerPredicate(CmpInst::Predicate FPPred) {
 }
 
 /// Analyze a PN to determine whether it represents a simple floating-point
-/// induction variable, with constant fp init, increment, and exit values.
+/// induction variable, with constant fp init, increment, and exit values,
+/// whose exit condition is to be evaluated on every iteration of the loop.
 ///
 /// Returns a FloatingPointIV struct if matched, std::nullopt otherwise.
 static std::optional<FloatingPointIV>
-maybeFloatingPointRecurrence(Loop *L, PHINode *PN) {
+maybeFloatingPointRecurrence(Loop *L, PHINode *PN, const DominatorTree &DT) {
+  assert(L->getLoopLatch() && "Must be in simplified form.");
+
   // Identify incoming and backedge for the PN.
   unsigned IncomingEdge = L->contains(PN->getIncomingBlock(0));
   unsigned BackEdge = IncomingEdge ^ 1;
@@ -305,15 +273,21 @@ maybeFloatingPointRecurrence(Loop *L, PHINode *PN) {
   // of the loop.  If not, the new IV can overflow and no one will notice.
   // The branch block must be in the loop and one of the successors must be out
   // of the loop.
-  auto *BI = dyn_cast<BranchInst>(Compare->user_back());
+  auto *BI = dyn_cast<CondBrInst>(Compare->user_back());
   if (!BI)
     return std::nullopt;
 
-  assert(BI->isConditional() && "Can't use fcmp if not conditional");
-  if (!L->contains(BI->getParent()) ||
+  BasicBlock *ExitingBB = BI->getParent();
+  if (!L->contains(ExitingBB) ||
       (L->contains(BI->getSuccessor(0)) && L->contains(BI->getSuccessor(1))))
     return std::nullopt;
 
+  // Ensure that the fcmp exit comparison runs on every iteration of the loop,
+  // otherwise the IV may be incremented past the exit value, thus overflowing.
+  if (!DT.dominates(ExitingBB, L->getLoopLatch()))
+    return std::nullopt;
+
+  bool ExitsOnTrue = !L->contains(BI->getSuccessor(0));
   // If it isn't a comparison with an integer-as-fp (the exit value), we can't
   // transform it.
   auto *ExitValueVal = dyn_cast<ConstantFP>(Compare->getOperand(1));
@@ -322,7 +296,7 @@ maybeFloatingPointRecurrence(Loop *L, PHINode *PN) {
 
   return FloatingPointIV(InitValueVal->getValueAPF(),
                          IncValueVal->getValueAPF(),
-                         ExitValueVal->getValueAPF(), Compare, Incr);
+                         ExitValueVal->getValueAPF(), Compare, ExitsOnTrue);
 }
 
 /// Ensure that the floating-point IV can be converted to a semantics-preserving
@@ -361,62 +335,49 @@ tryConvertToIntegerIV(const FloatingPointIV &FPIV) {
   if (IncrValue == 0)
     return std::nullopt;
 
-  // Positive and negative strides have different safety conditions.
-  if (IncrValue > 0) {
-    // If we have a positive stride, we require the init to be less than the
-    // exit value.
-    if (InitValue >= ExitValue)
-      return std::nullopt;
+  // Compute the predicate under which the loop keeps iterating.
+  CmpInst::Predicate ContinuePred =
+      FPIV.ExitsOnTrue ? CmpInst::getInversePredicate(NewPred) : NewPred;
 
-    uint32_t Range = uint32_t(ExitValue - InitValue);
-    // Check for infinite loop, either:
-    // while (i <= Exit) or until (i > Exit)
-    if (NewPred == CmpInst::ICMP_SLE || NewPred == CmpInst::ICMP_SGT) {
-      if (++Range == 0)
-        return std::nullopt; // Range overflows.
-    }
-
-    unsigned Leftover = Range % uint32_t(IncrValue);
-
-    // If this is an equality comparison, we require that the strided value
-    // exactly land on the exit value, otherwise the IV condition will wrap
-    // around and do things the fp IV wouldn't.
-    if ((NewPred == CmpInst::ICMP_EQ || NewPred == CmpInst::ICMP_NE) &&
-        Leftover != 0)
-      return std::nullopt;
-
-    // If the stride would wrap around the i32 before exiting, we can't
-    // transform the IV.
-    if (Leftover != 0 && int32_t(ExitValue + IncrValue) < ExitValue)
-      return std::nullopt;
-  } else {
-    // If we have a negative stride, we require the init to be greater than the
-    // exit value.
-    if (InitValue <= ExitValue)
-      return std::nullopt;
-
-    uint32_t Range = uint32_t(InitValue - ExitValue);
-    // Check for infinite loop, either:
-    // while (i >= Exit) or until (i < Exit)
-    if (NewPred == CmpInst::ICMP_SGE || NewPred == CmpInst::ICMP_SLT) {
-      if (++Range == 0)
-        return std::nullopt; // Range overflows.
-    }
-
-    unsigned Leftover = Range % uint32_t(-IncrValue);
-
-    // If this is an equality comparison, we require that the strided value
-    // exactly land on the exit value, otherwise the IV condition will wrap
-    // around and do things the fp IV wouldn't.
-    if ((NewPred == CmpInst::ICMP_EQ || NewPred == CmpInst::ICMP_NE) &&
-        Leftover != 0)
-      return std::nullopt;
-
-    // If the stride would wrap around the i32 before exiting, we can't
-    // transform the IV.
-    if (Leftover != 0 && int32_t(ExitValue + IncrValue) > ExitValue)
-      return std::nullopt;
+  // Normalize to positive stride.
+  int64_t Start = InitValue, Step = IncrValue, Bound = ExitValue;
+  if (Step < 0) {
+    Start = -Start;
+    Step = -Step;
+    Bound = -Bound;
+    ContinuePred = CmpInst::getSwappedPredicate(ContinuePred);
   }
+
+  // Start of IV is below the exit value.
+  if (Start >= Bound)
+    return std::nullopt;
+
+  // Compute the last value of the incremented IV.
+  uint64_t Dist = Bound - Start;
+  int64_t Last;
+  switch (ContinuePred) {
+  case CmpInst::ICMP_SLT:
+    Last = Start + alignTo(Dist, Step);
+    break;
+  case CmpInst::ICMP_SLE:
+    Last = Start + alignTo(Dist + 1, Step);
+    break;
+  case CmpInst::ICMP_NE:
+    // The strided value must exactly land on the exit value.
+    if (Dist % Step != 0)
+      return std::nullopt;
+    Last = Bound;
+    break;
+  case CmpInst::ICMP_EQ:
+    Last = Start + Step == Bound ? Bound + Step : Start + Step;
+    break;
+  default:
+    return std::nullopt;
+  }
+
+  // The integer IV must not overflow before the loop exits.
+  if (!isInt<32>(Last))
+    return std::nullopt;
 
   return IntegerIV{InitValue, IncrValue, ExitValue, NewPred};
 }
@@ -432,7 +393,7 @@ static void canonicalizeToIntegerIV(Loop *L, PHINode *PN,
 
   IntegerType *Int32Ty = Type::getInt32Ty(PN->getContext());
   auto *Incr = cast<BinaryOperator>(PN->getIncomingValue(BackEdge));
-  auto *BI = cast<BranchInst>(FPIV.Compare->user_back());
+  auto *BI = cast<CondBrInst>(FPIV.Compare->user_back());
 
   LLVM_DEBUG(dbgs() << "INDVARS: Rewriting floating-point IV to integer IV:\n"
                     << "   Init: " << IIV.InitValue << "\n"
@@ -499,7 +460,7 @@ static void canonicalizeToIntegerIV(Loop *L, PHINode *PN,
 ///   bar((double)i);
 bool IndVarSimplify::handleFloatingPointIV(Loop *L, PHINode *PN) {
   // See if the PN matches a floating-point IV pattern.
-  auto FPIV = maybeFloatingPointRecurrence(L, PN);
+  auto FPIV = maybeFloatingPointRecurrence(L, PN, *DT);
   if (!FPIV)
     return false;
 
@@ -564,14 +525,15 @@ bool IndVarSimplify::rewriteFirstIterationLoopExitValues(Loop *L) {
         // traces which lead to this exit being taken on the 2nd iteration
         // aren't.)  Note that this is about whether the exit branch is
         // executed, not about whether it is taken.
-        if (!L->getLoopLatch() || !DT->dominates(IncomingBB, L->getLoopLatch()))
+        if (!L->getLoopLatch() ||
+            !DT->dominates(IncomingBB, L->getLoopLatch()))
           continue;
 
         // Get condition that leads to the exit path.
         auto *TermInst = IncomingBB->getTerminator();
 
         Value *Cond = nullptr;
-        if (auto *BI = dyn_cast<BranchInst>(TermInst)) {
+        if (auto *BI = dyn_cast<CondBrInst>(TermInst)) {
           // Must be a conditional branch, otherwise the block
           // should not be in the loop.
           Cond = BI->getCondition();
@@ -616,7 +578,8 @@ bool IndVarSimplify::rewriteFirstIterationLoopExitValues(Loop *L) {
 /// Update information about the induction variable that is extended by this
 /// sign or zero extend operation. This is used to determine the final width of
 /// the IV before actually widening it.
-static void visitIVCast(CastInst *Cast, WideIVInfo &WI, ScalarEvolution *SE,
+static void visitIVCast(CastInst *Cast, WideIVInfo &WI,
+                        ScalarEvolution *SE,
                         const TargetTransformInfo *TTI) {
   bool IsSigned = Cast->getOpcode() == Instruction::SExt;
   if (!IsSigned && Cast->getOpcode() != Instruction::ZExt)
@@ -641,9 +604,11 @@ static void visitIVCast(CastInst *Cast, WideIVInfo &WI, ScalarEvolution *SE,
   // because at least an ADD is required to increment the induction variable. We
   // could compute more comprehensively the cost of all instructions on the
   // induction variable when necessary.
-  if (TTI && TTI->getArithmeticInstrCost(Instruction::Add, Ty) >
+  TTI::TargetCostKind CostKind = TTI::TCK_RecipThroughput;
+  if (TTI && TTI->getArithmeticInstrCost(Instruction::Add, Ty, CostKind) >
                  TTI->getArithmeticInstrCost(Instruction::Add,
-                                             Cast->getOperand(0)->getType())) {
+                                             Cast->getOperand(0)->getType(),
+                                             CostKind)) {
     return;
   }
 
@@ -682,7 +647,7 @@ public:
   IndVarSimplifyVisitor(PHINode *IV, ScalarEvolution *SCEV,
                         const TargetTransformInfo *TTI,
                         const DominatorTree *DTree)
-      : SE(SCEV), TTI(TTI), IVPhi(IV) {
+    : SE(SCEV), TTI(TTI), IVPhi(IV) {
     DT = DTree;
     WI.NarrowIV = IVPhi;
   }
@@ -698,7 +663,8 @@ public:
 /// candidates for simplification.
 ///
 /// Sign/Zero extend elimination is interleaved with IV simplification.
-bool IndVarSimplify::simplifyAndExtend(Loop *L, SCEVExpander &Rewriter,
+bool IndVarSimplify::simplifyAndExtend(Loop *L,
+                                       SCEVExpander &Rewriter,
                                        LoopInfo *LI) {
   SmallVector<WideIVInfo, 8> WideIVs;
 
@@ -735,7 +701,7 @@ bool IndVarSimplify::simplifyAndExtend(Loop *L, SCEVExpander &Rewriter,
       if (Visitor.WI.WidestNativeType) {
         WideIVs.push_back(Visitor.WI);
       }
-    } while (!LoopPhis.empty());
+    } while(!LoopPhis.empty());
 
     // Continue if we disallowed widening.
     if (!WidenIndVars)
@@ -744,9 +710,9 @@ bool IndVarSimplify::simplifyAndExtend(Loop *L, SCEVExpander &Rewriter,
     for (; !WideIVs.empty(); WideIVs.pop_back()) {
       unsigned ElimExt;
       unsigned Widened;
-      if (PHINode *WidePhi = createWideIV(WideIVs.back(), LI, SE, Rewriter, DT,
-                                          DeadInsts, ElimExt, Widened,
-                                          HasGuards, UsePostIncrementRanges)) {
+      if (PHINode *WidePhi = createWideIV(
+              WideIVs.back(), LI, SE, Rewriter, DT, DeadInsts, ElimExt, Widened,
+              HasGuards, Opts.indvars_post_increment_ranges)) {
         NumElimExt += ElimExt;
         NumWidened += Widened;
         Changed = true;
@@ -803,7 +769,7 @@ static PHINode *getLoopPhiForCounter(Value *IncV, Loop *L) {
 /// Whether the current loop exit test is based on this value.  Currently this
 /// is limited to a direct use in the loop condition.
 static bool isLoopExitTestBasedOn(Value *V, BasicBlock *ExitingBB) {
-  BranchInst *BI = cast<BranchInst>(ExitingBB->getTerminator());
+  CondBrInst *BI = cast<CondBrInst>(ExitingBB->getTerminator());
   ICmpInst *ICmp = dyn_cast<ICmpInst>(BI->getCondition());
   // TODO: Allow non-icmp loop test.
   if (!ICmp)
@@ -822,7 +788,7 @@ static bool needsLFTR(Loop *L, BasicBlock *ExitingBB) {
   // test.  This is critical for when SCEV's cached ExitCount is less precise
   // than the current IR (such as after we've proven a particular exit is
   // actually dead and thus the BE count never reaches our ExitCount.)
-  BranchInst *BI = cast<BranchInst>(ExitingBB->getTerminator());
+  CondBrInst *BI = cast<CondBrInst>(ExitingBB->getTerminator());
   if (L->isLoopInvariant(BI->getCondition()))
     return false;
 
@@ -865,7 +831,7 @@ static bool needsLFTR(Loop *L, BasicBlock *ExitingBB) {
 /// Recursive helper for hasConcreteDef(). Unfortunately, this currently boils
 /// down to checking that all operands are constant and listing instructions
 /// that may hide undef.
-static bool hasConcreteDefImpl(Value *V, SmallPtrSetImpl<Value *> &Visited,
+static bool hasConcreteDefImpl(Value *V, SmallPtrSetImpl<Value*> &Visited,
                                unsigned Depth) {
   if (isa<Constant>(V))
     return !isa<UndefValue>(V);
@@ -880,14 +846,14 @@ static bool hasConcreteDefImpl(Value *V, SmallPtrSetImpl<Value *> &Visited,
     return false;
 
   // Load and return values may be undef.
-  if (I->mayReadFromMemory() || isa<CallInst>(I) || isa<InvokeInst>(I))
+  if(I->mayReadFromMemory() || isa<CallInst>(I) || isa<InvokeInst>(I))
     return false;
 
   // Optimistically handle other instructions.
   for (Value *Op : I->operands()) {
     if (!Visited.insert(Op).second)
       continue;
-    if (!hasConcreteDefImpl(Op, Visited, Depth + 1))
+    if (!hasConcreteDefImpl(Op, Visited, Depth+1))
       return false;
   }
   return true;
@@ -899,7 +865,7 @@ static bool hasConcreteDefImpl(Value *V, SmallPtrSetImpl<Value *> &Visited,
 /// TODO: If we decide that this is a good approach to checking for undef, we
 /// may factor it into a common location.
 static bool hasConcreteDef(Value *V) {
-  SmallPtrSet<Value *, 8> Visited;
+  SmallPtrSet<Value*, 8> Visited;
   Visited.insert(V);
   return hasConcreteDefImpl(V, Visited, 0);
 }
@@ -907,7 +873,8 @@ static bool hasConcreteDef(Value *V) {
 /// Return true if the given phi is a "counter" in L.  A counter is an
 /// add recurance (of integer or pointer type) with an arbitrary start, and a
 /// step of 1.  Note that L must have exactly one latch.
-static bool isLoopCounter(PHINode *Phi, Loop *L, ScalarEvolution *SE) {
+static bool isLoopCounter(PHINode* Phi, Loop *L,
+                          ScalarEvolution *SE) {
   assert(Phi->getParent() == L->getHeader());
   assert(L->getLoopLatch());
 
@@ -932,11 +899,11 @@ static bool isLoopCounter(PHINode *Phi, Loop *L, ScalarEvolution *SE) {
 /// valid count without scaling the address stride, so it remains a pointer
 /// expression as far as SCEV is concerned.
 static PHINode *FindLoopCounter(Loop *L, BasicBlock *ExitingBB,
-                                const SCEV *BECount, ScalarEvolution *SE,
-                                DominatorTree *DT) {
+                                const SCEV *BECount,
+                                ScalarEvolution *SE, DominatorTree *DT) {
   uint64_t BCWidth = SE->getTypeSizeInBits(BECount->getType());
 
-  Value *Cond = cast<BranchInst>(ExitingBB->getTerminator())->getCondition();
+  Value *Cond = cast<CondBrInst>(ExitingBB->getTerminator())->getCondition();
 
   // Loop over all of the PHI nodes, looking for a simple counter.
   PHINode *BestPhi = nullptr;
@@ -1026,7 +993,7 @@ static Value *genLoopLimit(PHINode *IndVar, BasicBlock *ExitingBB,
   // exit count add(zext(add)) expression.
   if (IndVar->getType()->isIntegerTy() &&
       SE->getTypeSizeInBits(AR->getType()) >
-          SE->getTypeSizeInBits(ExitCount->getType())) {
+      SE->getTypeSizeInBits(ExitCount->getType())) {
     const SCEV *IVInit = AR->getStart();
     if (!isa<SCEVConstant>(IVInit) || !isa<SCEVConstant>(ExitCount)) {
       const SCEV *TruncExpr = SE->getTruncateExpr(AR, ExitCount->getType());
@@ -1052,14 +1019,14 @@ static Value *genLoopLimit(PHINode *IndVar, BasicBlock *ExitingBB,
 /// able to rewrite the exit tests of any loop where the SCEV analysis can
 /// determine a loop-invariant trip count of the loop, which is actually a much
 /// broader range than just linear tests.
-bool IndVarSimplify::linearFunctionTestReplace(Loop *L, BasicBlock *ExitingBB,
-                                               const SCEV *ExitCount,
-                                               PHINode *IndVar,
-                                               SCEVExpander &Rewriter) {
+bool IndVarSimplify::
+linearFunctionTestReplace(Loop *L, BasicBlock *ExitingBB,
+                          const SCEV *ExitCount,
+                          PHINode *IndVar, SCEVExpander &Rewriter) {
   assert(L->getLoopLatch() && "Loop no longer in simplified form?");
   assert(isLoopCounter(IndVar, L, SE));
-  Instruction *const IncVar =
-      cast<Instruction>(IndVar->getIncomingValueForBlock(L->getLoopLatch()));
+  Instruction * const IncVar =
+    cast<Instruction>(IndVar->getIncomingValueForBlock(L->getLoopLatch()));
 
   // Initialize CmpIndVar to the preincremented IV.
   Value *CmpIndVar = IndVar;
@@ -1113,7 +1080,7 @@ bool IndVarSimplify::linearFunctionTestReplace(Loop *L, BasicBlock *ExitingBB,
   }
 
   // Insert a new icmp_ne or icmp_eq instruction before the branch.
-  BranchInst *BI = cast<BranchInst>(ExitingBB->getTerminator());
+  CondBrInst *BI = cast<CondBrInst>(ExitingBB->getTerminator());
   ICmpInst::Predicate P;
   if (L->contains(BI->getSuccessor(0)))
     P = ICmpInst::ICMP_NE;
@@ -1147,19 +1114,19 @@ bool IndVarSimplify::linearFunctionTestReplace(Loop *L, BasicBlock *ExitingBB,
     const SCEV *IV = SE->getSCEV(CmpIndVar);
     const SCEV *TruncatedIV = SE->getTruncateExpr(IV, ExitCnt->getType());
     const SCEV *ZExtTrunc =
-        SE->getZeroExtendExpr(TruncatedIV, CmpIndVar->getType());
+      SE->getZeroExtendExpr(TruncatedIV, CmpIndVar->getType());
 
     if (ZExtTrunc == IV) {
       Extended = true;
-      ExitCnt =
-          Builder.CreateZExt(ExitCnt, IndVar->getType(), "wide.trip.count");
+      ExitCnt = Builder.CreateZExt(ExitCnt, IndVar->getType(),
+                                   "wide.trip.count");
     } else {
       const SCEV *SExtTrunc =
-          SE->getSignExtendExpr(TruncatedIV, CmpIndVar->getType());
+        SE->getSignExtendExpr(TruncatedIV, CmpIndVar->getType());
       if (SExtTrunc == IV) {
         Extended = true;
-        ExitCnt =
-            Builder.CreateSExt(ExitCnt, IndVar->getType(), "wide.trip.count");
+        ExitCnt = Builder.CreateSExt(ExitCnt, IndVar->getType(),
+                                     "wide.trip.count");
       }
     }
 
@@ -1167,8 +1134,8 @@ bool IndVarSimplify::linearFunctionTestReplace(Loop *L, BasicBlock *ExitingBB,
       bool Discard;
       L->makeLoopInvariant(ExitCnt, Discard);
     } else
-      CmpIndVar =
-          Builder.CreateTrunc(CmpIndVar, ExitCnt->getType(), "lftr.wideiv");
+      CmpIndVar = Builder.CreateTrunc(CmpIndVar, ExitCnt->getType(),
+                                      "lftr.wideiv");
   }
   LLVM_DEBUG(dbgs() << "INDVARS: Rewriting loop exit condition to:\n"
                     << "      LHS:" << *CmpIndVar << '\n'
@@ -1201,14 +1168,13 @@ bool IndVarSimplify::linearFunctionTestReplace(Loop *L, BasicBlock *ExitingBB,
 /// exit block to reduce register pressure in the loop.
 bool IndVarSimplify::sinkUnusedInvariants(Loop *L) {
   BasicBlock *ExitBlock = L->getExitBlock();
-  if (!ExitBlock)
-    return false;
+  if (!ExitBlock) return false;
 
   BasicBlock *Preheader = L->getLoopPreheader();
-  if (!Preheader)
-    return false;
+  if (!Preheader) return false;
 
   bool MadeAnyChanges = false;
+  SmallVector<Value *, 16> SunkInsts;
   for (Instruction &I : llvm::make_early_inc_range(llvm::reverse(*Preheader))) {
 
     // Skip BB Terminator.
@@ -1228,8 +1194,11 @@ bool IndVarSimplify::sinkUnusedInvariants(Loop *L) {
     if (I.mayHaveSideEffects() || I.mayReadFromMemory())
       continue;
 
-    // Skip debug or pseudo instructions.
-    if (I.isDebugOrPseudoInst())
+    // Don't sink convergent calls. Not every thread that executes the
+    // preheader necessarily reaches the exit block (e.g. a thread may be
+    // terminated inside the loop), so sinking could change the set of threads
+    // that execute the call together.
+    if (auto *CI = dyn_cast<CallInst>(&I); CI && CI->isConvergent())
       continue;
 
     // Skip eh pad instructions.
@@ -1250,7 +1219,8 @@ bool IndVarSimplify::sinkUnusedInvariants(Loop *L) {
       Instruction *User = cast<Instruction>(U.getUser());
       BasicBlock *UseBB = User->getParent();
       if (PHINode *P = dyn_cast<PHINode>(User)) {
-        unsigned i = PHINode::getIncomingValueNumForOperand(U.getOperandNo());
+        unsigned i =
+          PHINode::getIncomingValueNumForOperand(U.getOperandNo());
         UseBB = P->getIncomingBlock(i);
       }
       if (UseBB == Preheader || L->contains(UseBB)) {
@@ -1265,14 +1235,17 @@ bool IndVarSimplify::sinkUnusedInvariants(Loop *L) {
 
     // Otherwise, sink it to the exit block.
     I.moveBefore(ExitBlock->getFirstInsertionPt());
-    SE->forgetValue(&I);
+    SunkInsts.push_back(&I);
     MadeAnyChanges = true;
   }
+
+  if (!SunkInsts.empty())
+    SE->forgetValues(SunkInsts);
 
   return MadeAnyChanges;
 }
 
-static void replaceExitCond(BranchInst *BI, Value *NewCond,
+static void replaceExitCond(CondBrInst *BI, Value *NewCond,
                             SmallVectorImpl<WeakTrackingVH> &DeadInsts) {
   auto *OldCond = BI->getCondition();
   LLVM_DEBUG(dbgs() << "Replacing condition of loop-exiting branch " << *BI
@@ -1284,7 +1257,7 @@ static void replaceExitCond(BranchInst *BI, Value *NewCond,
 
 static Constant *createFoldedExitCond(const Loop *L, BasicBlock *ExitingBB,
                                       bool IsTaken) {
-  BranchInst *BI = cast<BranchInst>(ExitingBB->getTerminator());
+  CondBrInst *BI = cast<CondBrInst>(ExitingBB->getTerminator());
   bool ExitIfTrue = !L->contains(*succ_begin(ExitingBB));
   auto *OldCond = BI->getCondition();
   return ConstantInt::get(OldCond->getType(),
@@ -1293,7 +1266,7 @@ static Constant *createFoldedExitCond(const Loop *L, BasicBlock *ExitingBB,
 
 static void foldExit(const Loop *L, BasicBlock *ExitingBB, bool IsTaken,
                      SmallVectorImpl<WeakTrackingVH> &DeadInsts) {
-  BranchInst *BI = cast<BranchInst>(ExitingBB->getTerminator());
+  CondBrInst *BI = cast<CondBrInst>(ExitingBB->getTerminator());
   auto *NewCond = createFoldedExitCond(L, ExitingBB, IsTaken);
   replaceExitCond(BI, NewCond, DeadInsts);
 }
@@ -1307,8 +1280,8 @@ static void replaceLoopPHINodesWithPreheaderValues(
   SmallVector<Instruction *> Worklist;
   for (auto &PN : LoopHeader->phis()) {
     auto *PreheaderIncoming = PN.getIncomingValueForBlock(LoopPreheader);
-    for (User *U : PN.users())
-      Worklist.push_back(cast<Instruction>(U));
+    for (Instruction *U : PN.users())
+      Worklist.push_back(U);
     SE.forgetValue(&PN);
     PN.replaceAllUsesWith(PreheaderIncoming);
     DeadInsts.emplace_back(&PN);
@@ -1328,8 +1301,8 @@ static void replaceLoopPHINodesWithPreheaderValues(
 
     Value *Res = simplifyInstruction(I, I->getDataLayout());
     if (Res && LI->replacementPreservesLCSSAForm(I, Res)) {
-      for (User *U : I->users())
-        Worklist.push_back(cast<Instruction>(U));
+      for (Instruction *U : I->users())
+        Worklist.push_back(U);
       I->replaceAllUsesWith(Res);
       DeadInsts.emplace_back(I);
     }
@@ -1350,7 +1323,7 @@ createInvariantCond(const Loop *L, BasicBlock *ExitingBB,
   if (ExitIfTrue)
     InvariantPred = ICmpInst::getInversePredicate(InvariantPred);
   IRBuilder<> Builder(Preheader->getTerminator());
-  BranchInst *BI = cast<BranchInst>(ExitingBB->getTerminator());
+  CondBrInst *BI = cast<CondBrInst>(ExitingBB->getTerminator());
   return Builder.CreateICmp(InvariantPred, LHSV, RHSV,
                             BI->getCondition()->getName());
 }
@@ -1364,7 +1337,7 @@ createReplacement(ICmpInst *ICmp, const Loop *L, BasicBlock *ExitingBB,
   Value *RHS = ICmp->getOperand(1);
 
   // 'LHS pred RHS' should now mean that we stay in loop.
-  auto *BI = cast<BranchInst>(ExitingBB->getTerminator());
+  auto *BI = cast<CondBrInst>(ExitingBB->getTerminator());
   if (Inverted)
     Pred = ICmpInst::getInverseCmpPredicate(Pred);
 
@@ -1391,9 +1364,9 @@ createReplacement(ICmpInst *ICmp, const Loop *L, BasicBlock *ExitingBB,
     // wrap". getLoopInvariantExitCondDuringFirstIterations knows how to deal
     // with umin in a smart way, but umin(a, b) - 1 will likely not simplify.
     // So we manually construct umin(a - 1, b - 1).
-    SmallVector<const SCEV *, 4> Elements;
+    SmallVector<SCEVUse, 4> Elements;
     if (auto *UMin = dyn_cast<SCEVUMinExpr>(MaxIter)) {
-      for (const SCEV *Op : UMin->operands())
+      for (SCEVUse Op : UMin->operands())
         Elements.push_back(SE->getMinusSCEV(Op, SE->getOne(Op->getType())));
       MaxIter = SE->getUMinFromMismatchedTypes(Elements);
     } else
@@ -1414,7 +1387,7 @@ createReplacement(ICmpInst *ICmp, const Loop *L, BasicBlock *ExitingBB,
 }
 
 static bool optimizeLoopExitWithUnknownExitCount(
-    const Loop *L, BranchInst *BI, BasicBlock *ExitingBB, const SCEV *MaxIter,
+    const Loop *L, CondBrInst *BI, BasicBlock *ExitingBB, const SCEV *MaxIter,
     bool SkipLastIter, ScalarEvolution *SE, SCEVExpander &Rewriter,
     SmallVectorImpl<WeakTrackingVH> &DeadInsts) {
   assert(
@@ -1527,14 +1500,13 @@ bool IndVarSimplify::canonicalizeExitCondition(Loop *L) {
   // rely on them which results in SCEV caching sub-optimal answers.  The
   // concern about caching sub-optimal results is why we only query SCEVs of
   // the loop invariant RHS here.
-  SmallVector<BasicBlock *, 16> ExitingBlocks;
+  SmallVector<BasicBlock*, 16> ExitingBlocks;
   L->getExitingBlocks(ExitingBlocks);
   bool Changed = false;
   for (auto *ExitingBB : ExitingBlocks) {
-    auto *BI = dyn_cast<BranchInst>(ExitingBB->getTerminator());
+    auto *BI = dyn_cast<CondBrInst>(ExitingBB->getTerminator());
     if (!BI)
       continue;
-    assert(BI->isConditional() && "exit branch must be conditional");
 
     auto *ICmp = dyn_cast<ICmpInst>(BI->getCondition());
     if (!ICmp || !ICmp->hasOneUse())
@@ -1576,10 +1548,9 @@ bool IndVarSimplify::canonicalizeExitCondition(Loop *L) {
   // Now that we've canonicalized the condition to match the extend,
   // see if we can rotate the extend out of the loop.
   for (auto *ExitingBB : ExitingBlocks) {
-    auto *BI = dyn_cast<BranchInst>(ExitingBB->getTerminator());
+    auto *BI = dyn_cast<CondBrInst>(ExitingBB->getTerminator());
     if (!BI)
       continue;
-    assert(BI->isConditional() && "exit branch must be conditional");
 
     auto *ICmp = dyn_cast<ICmpInst>(BI->getCondition());
     if (!ICmp || !ICmp->hasOneUse() || !ICmp->isUnsigned())
@@ -1654,7 +1625,7 @@ bool IndVarSimplify::canonicalizeExitCondition(Loop *L) {
 }
 
 bool IndVarSimplify::optimizeLoopExits(Loop *L, SCEVExpander &Rewriter) {
-  SmallVector<BasicBlock *, 16> ExitingBlocks;
+  SmallVector<BasicBlock*, 16> ExitingBlocks;
   L->getExitingBlocks(ExitingBlocks);
 
   // Remove all exits which aren't both rewriteable and execute on every
@@ -1667,7 +1638,7 @@ bool IndVarSimplify::optimizeLoopExits(Loop *L, SCEVExpander &Rewriter) {
       return true;
 
     // Can't rewrite non-branch yet.
-    BranchInst *BI = dyn_cast<BranchInst>(ExitingBB->getTerminator());
+    CondBrInst *BI = dyn_cast<CondBrInst>(ExitingBB->getTerminator());
     if (!BI)
       return true;
 
@@ -1699,20 +1670,20 @@ bool IndVarSimplify::optimizeLoopExits(Loop *L, SCEVExpander &Rewriter) {
   // all exits must dominate the latch, so there is a total dominance order
   // between them.
   llvm::sort(ExitingBlocks, [&](BasicBlock *A, BasicBlock *B) {
-    // std::sort sorts in ascending order, so we want the inverse of
-    // the normal dominance relation.
-    if (A == B)
-      return false;
-    if (DT->properlyDominates(A, B))
-      return true;
-    else {
-      assert(DT->properlyDominates(B, A) && "expected total dominance order!");
-      return false;
-    }
+               // std::sort sorts in ascending order, so we want the inverse of
+               // the normal dominance relation.
+               if (A == B) return false;
+               if (DT->properlyDominates(A, B))
+                 return true;
+               else {
+                 assert(DT->properlyDominates(B, A) &&
+                        "expected total dominance order!");
+                 return false;
+               }
   });
 #ifdef ASSERT
   for (unsigned i = 1; i < ExitingBlocks.size(); i++) {
-    assert(DT->dominates(ExitingBlocks[i - 1], ExitingBlocks[i]));
+    assert(DT->dominates(ExitingBlocks[i-1], ExitingBlocks[i]));
   }
 #endif
 
@@ -1739,7 +1710,7 @@ bool IndVarSimplify::optimizeLoopExits(Loop *L, SCEVExpander &Rewriter) {
     if (isa<SCEVCouldNotCompute>(ExactExitCount)) {
       // Okay, we do not know the exit count here. Can we at least prove that it
       // will remain the same within iteration space?
-      auto *BI = cast<BranchInst>(ExitingBB->getTerminator());
+      auto *BI = cast<CondBrInst>(ExitingBB->getTerminator());
       auto OptimizeCond = [&](bool SkipLastIter) {
         return optimizeLoopExitWithUnknownExitCount(L, BI, ExitingBB,
                                                     MaxBECount, SkipLastIter,
@@ -1842,7 +1813,7 @@ static bool crashingBBWithoutEffect(const BasicBlock &BB) {
 }
 
 bool IndVarSimplify::predicateLoopExits(Loop *L, SCEVExpander &Rewriter) {
-  SmallVector<BasicBlock *, 16> ExitingBlocks;
+  SmallVector<BasicBlock*, 16> ExitingBlocks;
   L->getExitingBlocks(ExitingBlocks);
 
   // Finally, see if we can rewrite our exit conditions into a loop invariant
@@ -1854,7 +1825,7 @@ bool IndVarSimplify::predicateLoopExits(Loop *L, SCEVExpander &Rewriter) {
   // This transformation looks a lot like a restricted form of dead loop
   // elimination, but restricted to read-only loops and without neccesssarily
   // needing to kill the loop entirely.
-  if (!LoopPredication)
+  if (!Opts.indvars_predicate_loops)
     return false;
 
   // Note: ExactBTC is the exact backedge taken count *iff* the loop exits
@@ -1875,7 +1846,7 @@ bool IndVarSimplify::predicateLoopExits(Loop *L, SCEVExpander &Rewriter) {
       return true;
 
     // Can't rewrite non-branch yet.
-    BranchInst *BI = dyn_cast<BranchInst>(ExitingBB->getTerminator());
+    CondBrInst *BI = dyn_cast<CondBrInst>(ExitingBB->getTerminator());
     if (!BI)
       return true;
 
@@ -1887,7 +1858,7 @@ bool IndVarSimplify::predicateLoopExits(Loop *L, SCEVExpander &Rewriter) {
     // within the loop which contains them.  This assumes trivially lcssa phis
     // have already been removed; TODO: generalize
     BasicBlock *ExitBlock =
-        BI->getSuccessor(L->contains(BI->getSuccessor(0)) ? 1 : 0);
+    BI->getSuccessor(L->contains(BI->getSuccessor(0)) ? 1 : 0);
     if (!ExitBlock->phis().empty())
       return true;
 
@@ -1945,6 +1916,11 @@ bool IndVarSimplify::predicateLoopExits(Loop *L, SCEVExpander &Rewriter) {
   if (ExitingBlocks.empty())
     return false;
 
+  // Predication may skip iterations of L, which is only safe if none of them
+  // would run forever. Calls that may not return are rejected below.
+  if (!isLoopNestFinite(L, *SE, *LI))
+    return false;
+
   // At this point, ExitingBlocks consists of only those blocks which are
   // predicatable.  Given that, we know we have at least one exit we can
   // predicate if the loop is doesn't have side effects and doesn't have any
@@ -1958,7 +1934,7 @@ bool IndVarSimplify::predicateLoopExits(Loop *L, SCEVExpander &Rewriter) {
     for (auto &I : *BB) {
       // TODO:isGuaranteedToTransfer
       if (I.mayHaveSideEffects()) {
-        if (!LoopPredicationTraps)
+        if (!Opts.indvars_predicate_loop_traps)
           return false;
         HasThreadLocalSideEffects = true;
         if (StoreInst *SI = dyn_cast<StoreInst>(&I)) {
@@ -1976,11 +1952,9 @@ bool IndVarSimplify::predicateLoopExits(Loop *L, SCEVExpander &Rewriter) {
       // Skip if the loop has tokens referenced outside the loop to avoid
       // changing convergence behavior.
       if (I.getType()->isTokenTy()) {
-        for (User *U : I.users()) {
-          Instruction *UserInst = dyn_cast<Instruction>(U);
-          if (UserInst && !L->contains(UserInst)) {
+        for (Instruction *UserInst : I.users()) {
+          if (!L->contains(UserInst))
             return false;
-          }
         }
       }
     }
@@ -2002,7 +1976,7 @@ bool IndVarSimplify::predicateLoopExits(Loop *L, SCEVExpander &Rewriter) {
   for (BasicBlock *ExitingBB : ExitingBlocks) {
     const SCEV *ExitCount = SE->getExitCount(L, ExitingBB);
 
-    auto *BI = cast<BranchInst>(ExitingBB->getTerminator());
+    auto *BI = cast<CondBrInst>(ExitingBB->getTerminator());
     if (HasThreadLocalSideEffects) {
       const BasicBlock *Unreachable = nullptr;
       for (const BasicBlock *Succ : BI->successors()) {
@@ -2018,7 +1992,8 @@ bool IndVarSimplify::predicateLoopExits(Loop *L, SCEVExpander &Rewriter) {
     }
     Value *NewCond;
     if (ExitCount == ExactBTC) {
-      NewCond = L->contains(BI->getSuccessor(0)) ? B.getFalse() : B.getTrue();
+      NewCond = L->contains(BI->getSuccessor(0)) ?
+        B.getFalse() : B.getTrue();
     } else {
       Value *ECV = Rewriter.expandCodeFor(ExitCount);
       if (!ExactBTCV)
@@ -2029,8 +2004,8 @@ bool IndVarSimplify::predicateLoopExits(Loop *L, SCEVExpander &Rewriter) {
         ECV = B.CreateZExt(ECV, WiderTy);
         RHS = B.CreateZExt(RHS, WiderTy);
       }
-      auto Pred = L->contains(BI->getSuccessor(0)) ? ICmpInst::ICMP_NE
-                                                   : ICmpInst::ICMP_EQ;
+      auto Pred = L->contains(BI->getSuccessor(0)) ?
+        ICmpInst::ICMP_NE : ICmpInst::ICMP_EQ;
       NewCond = B.CreateICmp(Pred, ECV, RHS);
     }
     Value *OldCond = BI->getCondition();
@@ -2089,9 +2064,9 @@ bool IndVarSimplify::run(Loop *L) {
   // that are recurrent in the loop, and substitute the exit values from the
   // loop into any instructions outside of the loop that use the final values
   // of the current expressions.
-  if (ReplaceExitValue != NeverRepl) {
+  if (Opts.replexitval != NeverRepl) {
     if (int Rewrites = rewriteLoopExitValues(L, LI, TLI, SE, TTI, Rewriter, DT,
-                                             ReplaceExitValue, DeadInsts)) {
+                                             Opts.replexitval, DeadInsts)) {
       NumReplaced += Rewrites;
       Changed = true;
     }
@@ -2105,7 +2080,7 @@ bool IndVarSimplify::run(Loop *L) {
   Changed |= canonicalizeExitCondition(L);
 
   // Try to eliminate loop exits based on analyzeable exit counts
-  if (optimizeLoopExits(L, Rewriter)) {
+  if (optimizeLoopExits(L, Rewriter))  {
     Changed = true;
     // Given we've changed exit counts, notify SCEV
     // Some nested loops may share same folded exit basic block,
@@ -2123,14 +2098,14 @@ bool IndVarSimplify::run(Loop *L) {
 
   // If we have a trip count expression, rewrite the loop's exit condition
   // using it.
-  if (!DisableLFTR) {
+  if (!Opts.disable_lftr) {
     BasicBlock *PreHeader = L->getLoopPreheader();
 
-    SmallVector<BasicBlock *, 16> ExitingBlocks;
+    SmallVector<BasicBlock*, 16> ExitingBlocks;
     L->getExitingBlocks(ExitingBlocks);
     for (BasicBlock *ExitingBB : ExitingBlocks) {
       // Can't rewrite non-branch yet.
-      if (!isa<BranchInst>(ExitingBB->getTerminator()))
+      if (!isa<CondBrInst>(ExitingBB->getTerminator()))
         continue;
 
       // If our exitting block exits multiple loops, we can only rewrite the
@@ -2166,8 +2141,9 @@ bool IndVarSimplify::run(Loop *L) {
       if (!Rewriter.isSafeToExpand(ExitCount))
         continue;
 
-      Changed |=
-          linearFunctionTestReplace(L, ExitingBB, ExitCount, IndVar, Rewriter);
+      Changed |= linearFunctionTestReplace(L, ExitingBB,
+                                           ExitCount, IndVar,
+                                           Rewriter);
     }
   }
   // Clear the rewriter cache, because values that are in the rewriter's cache
@@ -2215,9 +2191,10 @@ PreservedAnalyses IndVarSimplifyPass::run(Loop &L, LoopAnalysisManager &AM,
                                           LPMUpdater &) {
   Function *F = L.getHeader()->getParent();
   const DataLayout &DL = F->getDataLayout();
+  const ScalarOptions &Opts = getScalarOptions(*F);
 
-  IndVarSimplify IVS(&AR.LI, &AR.SE, &AR.DT, DL, &AR.TLI, &AR.TTI, AR.MSSA,
-                     WidenIndVars && AllowIVWidening);
+  IndVarSimplify IVS(Opts, &AR.LI, &AR.SE, &AR.DT, DL, &AR.TLI, &AR.TTI,
+                     AR.MSSA, WidenIndVars && Opts.indvars_widen_indvars);
   if (!IVS.run(&L))
     return PreservedAnalyses::all();
 

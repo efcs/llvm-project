@@ -43,6 +43,7 @@ template <class T, size_t N> class PODSmallVector {
                 "T is required to be a trivially copyable type");
   static_assert(std::is_trivially_default_constructible<T>::value,
                 "T is required to be trivially default constructible");
+  static_assert(N > 0, "PODSmallVector requires a non-zero inline capacity");
   T *First = nullptr;
   T *Last = nullptr;
   T *Cap = nullptr;
@@ -1166,6 +1167,54 @@ struct LocalName : Node {
   }
 };
 
+/// An entity local to a function contract specifier (a precondition or
+/// postcondition assertion) of the enclosing function, within which it is
+/// numbered: Ec [<contract-specifier number>] _ <entity name>
+/// [<discriminator>].
+class ContractScopedName final : public Node {
+  // The specifier number as mangled: empty for the first specifier, n-2 for
+  // the nth.
+  std::string_view Number;
+  const Node *Entity;
+
+public:
+  ContractScopedName(std::string_view Number_, const Node *Entity_)
+      : Node(KContractScopedName), Number(Number_), Entity(Entity_) {}
+
+  template <typename Fn> void match(Fn F) const { F(Number, Entity); }
+
+  std::string_view getBaseName() const override {
+    return Entity->getBaseName();
+  }
+
+  void printLeft(OutputBuffer &OB) const override {
+    OB += "{contract#";
+    if (Number.empty()) {
+      OB += '1';
+    } else {
+      constexpr unsigned long long MaxULL = ~0ULL;
+      unsigned long long Position = 0;
+      bool Overflow = false;
+      for (char C : Number) {
+        unsigned long long Digit = static_cast<unsigned long long>(C - '0');
+        if (Position > (MaxULL - Digit) / 10) {
+          Overflow = true;
+          break;
+        }
+        Position = Position * 10 + Digit;
+      }
+      if (!Overflow && Position <= MaxULL - 2) {
+        OB << (Position + 2);
+      } else {
+        OB += Number;
+        OB += "+2";
+      }
+    }
+    OB += "}::";
+    Entity->print(OB);
+  }
+};
+
 class QualifiedName final : public Node {
   // qualifier::name
   const Node *Qualifier;
@@ -1534,6 +1583,27 @@ public:
       OB.CurrentPackIndex = I;
       Child->print(OB);
     }
+  }
+};
+
+class PackIndexing final : public Node {
+  const Node *Pattern;
+  const Node *Index;
+
+public:
+  PackIndexing(const Node *Pattern_, const Node *Index_)
+      : Node(KPackIndexing), Pattern(Pattern_), Index(Index_) {}
+
+  template <typename Fn> void match(Fn F) const { F(Pattern, Index); }
+
+  void printLeft(OutputBuffer &OB) const override {
+    OB.printOpen('(');
+    ParameterPackExpansion PPE(Pattern);
+    PPE.printLeft(OB);
+    OB.printClose(')');
+    OB.printOpen('[');
+    OB.printLeft(*Index);
+    OB.printClose(']');
   }
 };
 
@@ -2065,7 +2135,7 @@ public:
     {
       ScopedOverride<bool> LT(OB.TemplateTracker.InsideTemplate, true);
       OB += "<";
-      OB.printLeft(*To);
+      To->print(OB);
       OB += ">";
     }
     OB.printOpen();
@@ -2837,8 +2907,8 @@ template <typename Derived, typename Alloc> struct AbstractManglingParser {
     ParsingLambdaParamsAtLevel = (size_t)-1;
     TryToParseTemplateArgs = true;
     PermitForwardTemplateReferences = false;
-    for (int I = 0; I != 3; ++I)
-      NumSyntheticTemplateParameters[I] = 0;
+    for (unsigned int & NumSyntheticTemplateParameter : NumSyntheticTemplateParameters)
+      NumSyntheticTemplateParameter = 0;
     ASTAllocator.reset();
   }
 
@@ -3125,6 +3195,25 @@ Node *AbstractManglingParser<Derived, Alloc>::parseLocalName(NameState *State) {
     if (N == nullptr)
       return nullptr;
     return make<LocalName>(Encoding, N);
+  }
+
+  // An entity declared in a function contract specifier (a closure type,
+  // block literal, static local variable or local type):
+  //   Ec [<contract-specifier number>] _ <entity name> [<discriminator>]
+  // (proposed; no operator name has '_' or a digit as its second character).
+  if (look() == 'c' && (look(1) == '_' || (look(1) >= '0' && look(1) <= '9'))) {
+    ++First;
+    std::string_view Number = parseNumber();
+    if (!consumeIf('_'))
+      return nullptr;
+    Node *N = getDerived().parseName(State);
+    if (N == nullptr)
+      return nullptr;
+    First = parse_discriminator(First, Last);
+    Node *Scoped = make<ContractScopedName>(Number, N);
+    if (Scoped == nullptr)
+      return nullptr;
+    return make<LocalName>(Encoding, Scoped);
   }
 
   Node *Entity = getDerived().parseName(State);
@@ -4531,6 +4620,18 @@ Node *AbstractManglingParser<Derived, Alloc>::parseType() {
       Result = make<ParameterPackExpansion>(Child);
       break;
     }
+    //           ::= Dy <type> <expression> # pack indexing (C++26)
+    case 'y': {
+      First += 2;
+      Node *Pattern = getDerived().parseType();
+      if (!Pattern)
+        return nullptr;
+      Node *Index = getDerived().parseExpr();
+      if (!Index)
+        return nullptr;
+      Result = make<PackIndexing>(Pattern, Index);
+      break;
+    }
     // Exception specifier on a function type.
     case 'o':
     case 'O':
@@ -4880,10 +4981,6 @@ Node *AbstractManglingParser<Derived, Alloc>::parseExprPrimary() {
       return make<StringLiteral>(T);
     return nullptr;
   }
-  case 'D':
-    if (consumeIf("Dn") && (consumeIf('0'), consumeIf('E')))
-      return make<NameType>("nullptr");
-    return nullptr;
   case 'T':
     // Invalid mangled name per
     //   http://sourcerytools.com/pipermail/cxx-abi-dev/2011-August/002422.html
@@ -4897,6 +4994,14 @@ Node *AbstractManglingParser<Derived, Alloc>::parseExprPrimary() {
       return nullptr;
     return make<LambdaExpr>(T);
   }
+  case 'D':
+    if (look(1) == 'n') {
+      if (consumeIf("Dn") && (consumeIf('0'), consumeIf('E')))
+        return make<NameType>("nullptr");
+      return nullptr;
+    }
+    // Other D-prefixed types (DB<n>_, Du, Di, Ds, ...) are ordinary types.
+    DEMANGLE_FALLTHROUGH;
   default: {
     // might be named type
     Node *T = getDerived().parseType();
@@ -5374,6 +5479,16 @@ Node *AbstractManglingParser<Derived, Alloc>::parseExpr() {
     if (Child == nullptr)
       return nullptr;
     return make<ParameterPackExpansion>(Child);
+  }
+  if (consumeIf("sy")) {
+    Node *Pattern = look() == 'T' ? getDerived().parseTemplateParam()
+                                  : getDerived().parseFunctionParam();
+    if (Pattern == nullptr)
+      return nullptr;
+    Node *Index = getDerived().parseExpr();
+    if (Index == nullptr)
+      return nullptr;
+    return make<PackIndexing>(Pattern, Index);
   }
   if (consumeIf("sZ")) {
     if (look() == 'T') {
@@ -6157,8 +6272,17 @@ AbstractManglingParser<Derived, Alloc>::parseTemplateArgs(bool TagTemplates) {
 // extension      ::= ___Z <encoding> _block_invoke
 // extension      ::= ___Z <encoding> _block_invoke<decimal-digit>+
 // extension      ::= ___Z <encoding> _block_invoke_<decimal-digit>+
+// extension      ::= __alloc_token__Z <encoding>
+// extension      ::= __alloc_token_<decimal-digit>+__Z <encoding>
 template <typename Derived, typename Alloc>
 Node *AbstractManglingParser<Derived, Alloc>::parse(bool ParseParams) {
+  bool AllocToken = consumeIf("__alloc_token_");
+  if (AllocToken) {
+    const char *Saved = First;
+    if (parseNumber().empty() || !consumeIf('_'))
+      First = Saved;
+  }
+
   if (consumeIf("_Z") || consumeIf("__Z")) {
     Node *Encoding = getDerived().parseEncoding(ParseParams);
     if (Encoding == nullptr)
@@ -6168,6 +6292,8 @@ Node *AbstractManglingParser<Derived, Alloc>::parse(bool ParseParams) {
           make<DotSuffix>(Encoding, std::string_view(First, Last - First));
       First = Last;
     }
+    if (AllocToken)
+      Encoding = make<DotSuffix>(Encoding, ".alloc_token");
     if (numLeft() != 0)
       return nullptr;
     return Encoding;

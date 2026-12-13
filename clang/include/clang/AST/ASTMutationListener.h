@@ -153,6 +153,11 @@ public:
   /// \param D the declaration marked as a variable with OpenMP allocator.
   virtual void DeclarationMarkedOpenMPAllocate(const Decl *D, const Attr *A) {}
 
+  /// A declaration is marked as an OpenMP indirect call target.
+  ///
+  /// \param D the declaration marked as an indirect call target.
+  virtual void DeclarationMarkedOpenMPIndirectCall(const Decl *D) {}
+
   /// A definition has been made visible by being redefined locally.
   ///
   /// \param D The definition that was previously not visible.
@@ -168,9 +173,6 @@ public:
   virtual void AddedAttributeToRecord(const Attr *Attr,
                                       const RecordDecl *Record) {}
 
-  /// The parser find the named module declaration.
-  virtual void EnteringModulePurview() {}
-
   /// An mangling number was added to a Decl
   ///
   /// \param D The decl that got a mangling number
@@ -184,6 +186,16 @@ public:
   ///
   /// \param Number The static local number that was added to the Decl
   virtual void AddedStaticLocalNumbers(const Decl *D, unsigned Number) {}
+
+  /// A local entity other than a closure type was found to be declared in a
+  /// function contract specifier, within which it is numbered and mangled.
+  ///
+  /// \param D The local entity
+  ///
+  /// \param Index The specifier's position in the function's
+  /// function-contract-specifier-seq
+  virtual void AddedContractSpecifierManglingIndex(const Decl *D,
+                                                   unsigned Index) {}
 
   /// An anonymous namespace was added the translation unit decl
   ///

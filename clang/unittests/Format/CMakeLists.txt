@@ -2,6 +2,7 @@
 # distinct target enables faster iteration times at low cost.
 add_distinct_clang_unittest(FormatTests
   AlignBracketsTest.cpp
+  AlignmentTest.cpp
   BracesInserterTest.cpp
   BracesRemoverTest.cpp
   CleanupTest.cpp
@@ -9,6 +10,7 @@ add_distinct_clang_unittest(FormatTests
   DefinitionBlockSeparatorTest.cpp
   FormatTest.cpp
   FormatTestComments.cpp
+  FormatTestContracts.cpp
   FormatTestCSharp.cpp
   FormatTestJS.cpp
   FormatTestJava.cpp

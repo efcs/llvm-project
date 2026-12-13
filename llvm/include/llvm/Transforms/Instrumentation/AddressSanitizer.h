@@ -16,6 +16,7 @@
 #include "llvm/IR/PassManager.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Transforms/Instrumentation/AddressSanitizerOptions.h"
+#include <string>
 
 namespace llvm {
 class Module;
@@ -30,6 +31,10 @@ struct AddressSanitizerOptions {
   int InstrumentationWithCallsThreshold = 7000;
   uint32_t MaxInlinePoisoningSize = 64;
   bool InsertVersionCheck = true;
+  /// The module name recorded in the globals' descriptors and passed to
+  /// __asan_before_dynamic_init; the module identifier when empty.  A front
+  /// end that remaps the filenames it embeds passes the remapped name.
+  std::string ModuleName;
 };
 
 /// Public interface to the address sanitizer module pass for instrumenting code
@@ -37,7 +42,8 @@ struct AddressSanitizerOptions {
 ///
 /// This adds 'asan.module_ctor' to 'llvm.global_ctors'. This pass may also
 /// run intependently of the function address sanitizer.
-class AddressSanitizerPass : public PassInfoMixin<AddressSanitizerPass> {
+class AddressSanitizerPass
+    : public RequiredPassInfoMixin<AddressSanitizerPass> {
 public:
   LLVM_ABI
   AddressSanitizerPass(const AddressSanitizerOptions &Options,
@@ -48,7 +54,6 @@ public:
   LLVM_ABI void
   printPipeline(raw_ostream &OS,
                 function_ref<StringRef(StringRef)> MapClassName2PassName);
-  static bool isRequired() { return true; }
 
 private:
   AddressSanitizerOptions Options;

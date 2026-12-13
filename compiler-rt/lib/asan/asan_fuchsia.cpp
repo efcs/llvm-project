@@ -26,8 +26,14 @@
 #  include "lsan/lsan_common.h"
 
 namespace __sanitizer {
-// ASan doesn't need to do anything else special in the startup hook.
-void EarlySanitizerInit() {}
+void EarlySanitizerInit() {
+  // TODO(https://fxbug.dev/297311726): Temporary soft-transition hook; remove
+  // once Fuchsia libc updates its memory_limit rounding to match
+  // RoundUpToPowerOfTwo(). Populates ShadowBounds before
+  // InitializeHighMemEnd() queries GetMaxUserVirtualAddress() so kHighMemEnd
+  // matches ShadowBounds.memory_limit - 1.
+  InitShadowBounds();
+}
 }  // namespace __sanitizer
 
 namespace __asan {
@@ -37,21 +43,27 @@ void InitializeShadowMemory() {
   // are used.
   InitShadowBounds();
 
+  CHECK_NE(__sanitizer::ShadowBounds.memory_limit, 0);
+
+  // `shadow_limit` is the end of the shadow reservation (`shadow_offset +
+  // (memory_limit >> ASAN_SHADOW_SCALE)`), whereas `shadow_base` is the start
+  // of the mapped shadow VMO above the unmapped shadow gap.
+  uptr full_shadow_size =
+      __sanitizer::ShadowBounds.memory_limit >> ASAN_SHADOW_SCALE;
+  CHECK_GE(__sanitizer::ShadowBounds.shadow_limit, full_shadow_size);
+  __asan_shadow_memory_dynamic_address =
+      __sanitizer::ShadowBounds.shadow_limit - full_shadow_size;
+
   if (Verbosity())
     PrintAddressSpaceLayout();
-
-  // Make sure SHADOW_OFFSET doesn't use __asan_shadow_memory_dynamic_address.
-  __asan_shadow_memory_dynamic_address = kDefaultShadowSentinel;
-  DCHECK(kLowShadowBeg != kDefaultShadowSentinel);
-  __asan_shadow_memory_dynamic_address = kLowShadowBeg;
 
   CHECK_EQ(kShadowGapEnd, kHighShadowBeg - 1);
   CHECK_EQ(kHighMemEnd, __sanitizer::ShadowBounds.memory_limit - 1);
   CHECK_EQ(kHighMemBeg, __sanitizer::ShadowBounds.shadow_limit);
   CHECK_EQ(kHighShadowBeg, __sanitizer::ShadowBounds.shadow_base);
   CHECK_EQ(kShadowGapEnd, __sanitizer::ShadowBounds.shadow_base - 1);
-  CHECK_EQ(kLowShadowEnd, 0);
-  CHECK_EQ(kLowShadowBeg, 0);
+  CHECK_EQ(kLowShadowEnd, MEM_TO_SHADOW(kLowMemEnd));
+  CHECK_EQ(kLowShadowBeg, __asan_shadow_memory_dynamic_address);
 }
 
 void AsanApplyToGlobals(globals_op_fptr op, const void *needle) {
