@@ -35,9 +35,8 @@ static_assert(static_cast<int>(evaluation_semantic::quick_enforce) == 4);
 static_assert(static_cast<int>(detection_mode::predicate_false) == 1);
 static_assert(static_cast<int>(detection_mode::evaluation_exception) == 2);
 
-// The underlying type of evaluation_semantic is 16-bit to match libstdc++,
-// which spells it __UINT16_TYPE__.  Getting this wrong is silently ABI-breaking
-// across the two standard libraries.
+// All three enums use __UINT16_TYPE__ to match libstdc++ and allow
+// implementation-defined enumerators >= 1000 per [support.contract.enum]/1.
 static_assert(sizeof(std::underlying_type_t<evaluation_semantic>) == 2);
-static_assert(sizeof(std::underlying_type_t<assertion_kind>) == 1);
-static_assert(sizeof(std::underlying_type_t<detection_mode>) == 1);
+static_assert(sizeof(std::underlying_type_t<assertion_kind>) == 2);
+static_assert(sizeof(std::underlying_type_t<detection_mode>) == 2);

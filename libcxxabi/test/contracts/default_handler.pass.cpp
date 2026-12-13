@@ -51,7 +51,7 @@ int main(int, char**) {
   __cxa_contract_violation_assert_observe_pf(nothing.data());
 
   // Called directly, with a chain that names no kind and evaluated nothing.
-  KindBlock kinds = make_kind_block(CXA_AK_UNSPECIFIED, CXA_ES_ENFORCE, CXA_DM_UNSPECIFIED);
+  KindBlock kinds = make_kind_block(__cxa_ak_unspecified, __cxa_es_enforce, __cxa_dm_unspecified);
   Violation v     = {kinds.get()};
   __contract_invoke_default_handler(&v);
   std::fflush(stderr);

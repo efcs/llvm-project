@@ -14,57 +14,71 @@
     contracts synopsis
 
 namespace std::contracts {
-  enum class assertion_kind : unspecified;
-  enum class evaluation_semantic : unspecified;
-  enum class detection_mode : unspecified;
+  enum class assertion_kind : unspecified {
+    pre    = 1,
+    post   = 2,
+    assert = 3
+  };
+  enum class evaluation_semantic : unspecified {
+    ignore        = 1,
+    observe       = 2,
+    enforce       = 3,
+    quick_enforce = 4
+  };
+  enum class detection_mode : unspecified {
+    predicate_false      = 1,
+    evaluation_exception = 2
+  };
 
   class contract_violation;
 
   void invoke_default_contract_violation_handler(const contract_violation&);
+
+  namespace controls {
+    inline constexpr unspecified enforced = unspecified; // since C++26 (P4451)
+  }
 }
 */
 
-#include <__config>
-#include <__contracts/abi.h>
-#include <source_location>
-#include <version>
-#if !defined(_LIBCPP_HAS_NO_PRAGMA_SYSTEM_HEADER)
-#  pragma GCC system_header
-#endif
+#if __cplusplus < 201103L && defined(_LIBCPP_USE_FROZEN_CXX03_HEADERS)
+#  include <__cxx03/__config>
+#else
+#  include <__config>
+#  include <version>
+
+#  if !defined(_LIBCPP_HAS_NO_PRAGMA_SYSTEM_HEADER)
+#    pragma GCC system_header
+#  endif
 
 // The interface names std::source_location, so, as in libstdc++, the header is
 // empty below C++20 (with or without -fcontracts, which reaches any dialect).
-#if _LIBCPP_STD_VER >= 20
+#  if _LIBCPP_STD_VER >= 20
+#    include <__contracts/abi.h>
+#    include <source_location>
 
 _LIBCPP_BEGIN_NAMESPACE_STD
 namespace contracts {
 
-enum class assertion_kind : unsigned char {
-  unspecified = 0,
-  pre         = 1,
-  post        = 2,
-  assert      = 3,
+// All three enumerations use __UINT16_TYPE__ to match libstdc++ and allow
+// implementation-defined enumerators >= 1000 per [support.contract.enum]/1.
+enum class assertion_kind : __UINT16_TYPE__ {
+  pre    = 1,
+  post   = 2,
+  assert = 3,
 };
-// 16-bit underlying type to match libstdc++ (which spells it __UINT16_TYPE__),
-// so a function returning evaluation_semantic by value has a consistent
-// calling-convention ABI across toolchains.
 enum class evaluation_semantic : __UINT16_TYPE__ {
-  unspecified      = 0,
-  ignore           = 1,
-  observe          = 2,
-  enforce          = 3,
-  quick_enforce    = 4,
+  ignore        = 1,
+  observe       = 2,
+  enforce       = 3,
+  quick_enforce = 4,
 };
-enum class detection_mode : unsigned char {
-  unspecified          = 0,
+enum class detection_mode : __UINT16_TYPE__ {
   predicate_false      = 1,
   evaluation_exception = 2,
 };
-using _DetectionMode = detection_mode;
 
-// The exported declarations below (and contract_violation, which befriends
-// one and declares another) opt out of the hidden visibility the namespace
-// gives every function.
+// The exported declarations below opt out of the hidden visibility the
+// namespace gives every function.
 _LIBCPP_BEGIN_EXPLICIT_ABI_ANNOTATIONS
 class contract_violation {
   // [support.contract.violation]: no user-accessible constructor; only the
@@ -79,38 +93,67 @@ public:
 
   _LIBCPP_HIDE_FROM_ABI assertion_kind kind() const noexcept {
     using namespace __cxxabiv1;
-    auto __raw = __cxa_find_field_value<__UINT8_TYPE__>(__chain_, CXA_FIELD_ASSERTION_KIND, CXA_AK_UNSPECIFIED);
+    auto __raw = __cxa_find_field_value<__UINT8_TYPE__>(__chain_, __cxa_field_assertion_kind, __cxa_ak_unspecified);
     return static_cast<assertion_kind>(__raw);
   }
 
   _LIBCPP_HIDE_FROM_ABI evaluation_semantic semantic() const noexcept {
     using namespace __cxxabiv1;
-    auto __raw = __cxa_find_field_value<__UINT8_TYPE__>(__chain_, CXA_FIELD_EVALUATION_SEMANTIC, CXA_ES_UNSPECIFIED);
+    auto __raw =
+        __cxa_find_field_value<__UINT8_TYPE__>(__chain_, __cxa_field_evaluation_semantic, __cxa_es_unspecified);
     return static_cast<evaluation_semantic>(__raw);
   }
 
-  _LIBCPP_HIDE_FROM_ABI _DetectionMode detection_mode() const noexcept {
+  _LIBCPP_HIDE_FROM_ABI contracts::detection_mode detection_mode() const noexcept {
     using namespace __cxxabiv1;
-    auto __raw = __cxa_find_field_value<__UINT8_TYPE__>(__chain_, CXA_FIELD_DETECTION_MODE, CXA_DM_UNSPECIFIED);
-    return static_cast<_DetectionMode>(__raw);
+    auto __raw = __cxa_find_field_value<__UINT8_TYPE__>(__chain_, __cxa_field_detection_mode, __cxa_dm_unspecified);
+    return static_cast<contracts::detection_mode>(__raw);
   }
 
   _LIBCPP_HIDE_FROM_ABI const char* comment() const noexcept {
     using namespace __cxxabiv1;
-    auto __p = __cxa_find_field_ptr<const char*>(__chain_, CXA_FIELD_COMMENT);
-    return __p ? *__p : "";
+    static constexpr __UINT8_TYPE__ __ids[2] = {__cxa_field_comment_rel32, __cxa_field_comment};
+    __UINT8_TYPE__ __matched                 = 0;
+    const void* __p                          = __cxa_find_field(__chain_, __ids, 2, &__matched);
+    if (!__p)
+      return "";
+    if (__matched == __cxa_field_comment_rel32) {
+      __INT32_TYPE__ __rel = *static_cast<const __INT32_TYPE__*>(__p);
+      return __rel != 0 ? reinterpret_cast<const char*>(__p) + __rel : "";
+    }
+    const char* __s = *static_cast<const char* const*>(__p);
+    return __s ? __s : "";
   }
 
   _LIBCPP_HIDE_FROM_ABI std::source_location location() const noexcept {
     using namespace __cxxabiv1;
-    auto __p = __cxa_find_field_ptr<__cxa_source_location>(__chain_, CXA_FIELD_SOURCE_LOCATION);
-    if (__p)
-      return std::source_location::__create_from_pointer(__p);
-    return std::source_location{};
+    static constexpr __UINT8_TYPE__ __ids[3] = {
+        __cxa_field_source_location_rel32,
+        __cxa_field_source_location_ptr,
+        __cxa_field_source_location,
+    };
+    __UINT8_TYPE__ __matched = 0;
+    const void* __p          = __cxa_find_field(__chain_, __ids, 3, &__matched);
+    if (!__p)
+      return std::source_location{};
+    const __cxa_source_location* __loc = nullptr;
+    if (__matched == __cxa_field_source_location_rel32) {
+      __INT32_TYPE__ __rel = *static_cast<const __INT32_TYPE__*>(__p);
+      if (__rel != 0)
+        __loc = reinterpret_cast<const __cxa_source_location*>(reinterpret_cast<const __UINT8_TYPE__*>(__p) + __rel);
+    } else if (__matched == __cxa_field_source_location_ptr) {
+      __loc = *static_cast<const __cxa_source_location* const*>(__p);
+    } else {
+      __loc = static_cast<const __cxa_source_location*>(__p);
+    }
+    return __loc ? std::source_location::__create_from_pointer(__loc) : std::source_location{};
   }
 
   _LIBCPP_HIDE_FROM_ABI bool is_terminating() const noexcept {
-    return semantic() == evaluation_semantic::enforce || semantic() == evaluation_semantic::quick_enforce;
+    using namespace __cxxabiv1;
+    auto __raw =
+        __cxa_find_field_value<__UINT8_TYPE__>(__chain_, __cxa_field_evaluation_semantic, __cxa_es_unspecified);
+    return __cxa_semantic_is_terminating(__raw);
   }
 
 private:
@@ -122,27 +165,25 @@ _LIBCPP_BEGIN_EXPLICIT_ABI_ANNOTATIONS
 _LIBCPP_EXPORTED_FROM_ABI void invoke_default_contract_violation_handler(const contract_violation&) noexcept;
 _LIBCPP_END_EXPLICIT_ABI_ANNOTATIONS
 
-#  if defined(__clang_contracts_p4451) && !defined(__cpp_contracts_labels)
-// P4451 without P3400: controls declares enforced alone, of an internal type
-// and in an inline namespace, so never P3400's controls::enforced.
+#    if defined(__clang_contracts_p4451) || (!defined(__clang__) && defined(__cpp_contracts) && __cpp_contracts >= 202611L)
+// P4451R2: terminating assertion control label std::contracts::controls::enforced.
 struct __enforced_label_t {
   _LIBCPP_HIDE_FROM_ABI explicit __enforced_label_t() = default;
 };
 namespace controls::inline __p4451 {
 inline constexpr __enforced_label_t enforced{};
 } // namespace controls::inline __p4451
-#  endif // __clang_contracts_p4451 && !__cpp_contracts_labels
+#    endif
 
 } // namespace contracts
 _LIBCPP_END_NAMESPACE_STD
 
-// Each extension's declarations follow, under the condition that makes them
-// available.
 // No declaration of ::handle_contract_violation: no standard library header
 // provides one ([basic.contract.handler]), and a user's (possibly noexcept)
 // replacement must not have to match one.  The runtime finds it through the
-// __handle_contract_violation alias the compiler emits for its definition.
+// __handle_contract_violation symbol emitted by the compiler for its definition.
 
-#endif // _LIBCPP_STD_VER >= 20
+#  endif // _LIBCPP_STD_VER >= 20
+#endif   // __cplusplus < 201103L && defined(_LIBCPP_USE_FROZEN_CXX03_HEADERS)
 
 #endif // _LIBCPP_CONTRACTS

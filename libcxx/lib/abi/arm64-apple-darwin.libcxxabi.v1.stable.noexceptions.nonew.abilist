@@ -1916,6 +1916,7 @@
 {'is_defined': True, 'name': '__ZNSt3__19basic_iosIwNS_11char_traitsIwEEED0Ev', 'type': 'FUNC'}
 {'is_defined': True, 'name': '__ZNSt3__19basic_iosIwNS_11char_traitsIwEEED1Ev', 'type': 'FUNC'}
 {'is_defined': True, 'name': '__ZNSt3__19basic_iosIwNS_11char_traitsIwEEED2Ev', 'type': 'FUNC'}
+{'is_defined': True, 'name': '__ZNSt3__19contracts41invoke_default_contract_violation_handlerERKNS0_18contract_violationE', 'type': 'FUNC'}
 {'is_defined': True, 'name': '__ZNSt3__19money_getIcNS_19istreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE', 'size': 0, 'type': 'OBJECT'}
 {'is_defined': True, 'name': '__ZNSt3__19money_getIcNS_19istreambuf_iteratorIcNS_11char_traitsIcEEEEE8__do_getERS4_S4_bRKNS_6localeEjRjRbRKNS_5ctypeIcEERNS_10unique_ptrIcPFvPvEEERPcSM_', 'type': 'FUNC'}
 {'is_defined': True, 'name': '__ZNSt3__19money_getIwNS_19istreambuf_iteratorIwNS_11char_traitsIwEEEEE2idE', 'size': 0, 'type': 'OBJECT'}
@@ -2601,10 +2602,38 @@
 {'is_defined': True, 'name': '__ZnwmSt11align_val_tRKSt9nothrow_t', 'type': 'I'}
 {'is_defined': True, 'name': '___cxa_bad_cast', 'type': 'I'}
 {'is_defined': True, 'name': '___cxa_bad_typeid', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_contract_violation', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_contract_violation_assert_enforce_ex', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_contract_violation_assert_enforce_ex_noexcept', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_contract_violation_assert_enforce_pf', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_contract_violation_assert_enforce_pf_noexcept', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_contract_violation_assert_observe_ex', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_contract_violation_assert_observe_ex_noexcept', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_contract_violation_assert_observe_pf', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_contract_violation_assert_observe_pf_noexcept', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_contract_violation_noexcept', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_contract_violation_post_enforce_ex', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_contract_violation_post_enforce_ex_noexcept', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_contract_violation_post_enforce_pf', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_contract_violation_post_enforce_pf_noexcept', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_contract_violation_post_observe_ex', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_contract_violation_post_observe_ex_noexcept', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_contract_violation_post_observe_pf', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_contract_violation_post_observe_pf_noexcept', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_contract_violation_pre_enforce_ex', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_contract_violation_pre_enforce_ex_noexcept', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_contract_violation_pre_enforce_pf', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_contract_violation_pre_enforce_pf_noexcept', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_contract_violation_pre_observe_ex', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_contract_violation_pre_observe_ex_noexcept', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_contract_violation_pre_observe_pf', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_contract_violation_pre_observe_pf_noexcept', 'type': 'I'}
 {'is_defined': True, 'name': '___cxa_current_primary_exception', 'type': 'I'}
 {'is_defined': True, 'name': '___cxa_decrement_exception_refcount', 'type': 'I'}
 {'is_defined': True, 'name': '___cxa_deleted_virtual', 'type': 'I'}
 {'is_defined': True, 'name': '___cxa_demangle', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_find_field', 'type': 'I'}
+{'is_defined': True, 'name': '___cxa_find_vendor_field', 'type': 'I'}
 {'is_defined': True, 'name': '___cxa_get_globals', 'type': 'I'}
 {'is_defined': True, 'name': '___cxa_get_globals_fast', 'type': 'I'}
 {'is_defined': True, 'name': '___cxa_guard_abort', 'type': 'I'}

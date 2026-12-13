@@ -20,4 +20,10 @@
 
 #include "cxxabi.h"
 
+#include <__config>
+
+#if defined(_LIBCXXABI_NO_EXCEPTIONS) == _LIBCPP_HAS_EXCEPTIONS
+#  error "libc++abi and libc++ disagree on whether exceptions are enabled"
+#endif
+
 #include "support/contracts_runtime.ipp"

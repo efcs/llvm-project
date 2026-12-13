@@ -25,9 +25,10 @@
 using namespace std::contracts;
 
 static int handler_calls                 = 0;
-static assertion_kind seen_kind          = assertion_kind::unspecified;
-static evaluation_semantic seen_semantic = evaluation_semantic::unspecified;
-static detection_mode seen_mode          = detection_mode::unspecified;
+static assertion_kind seen_kind          = assertion_kind::assert;
+static evaluation_semantic seen_semantic = evaluation_semantic::ignore;
+static detection_mode seen_mode          = detection_mode::evaluation_exception;
+static bool seen_terminating             = true;
 static const char* seen_comment          = nullptr;
 static int seen_line                     = 0;
 
@@ -35,11 +36,12 @@ static int seen_line                     = 0;
 // library's default handler, which is unreliable against a shared libc++.
 void handle_contract_violation(const contract_violation& v) {
   ++handler_calls;
-  seen_kind     = v.kind();
-  seen_semantic = v.semantic();
-  seen_mode     = v.detection_mode();
-  seen_comment  = v.comment();
-  seen_line     = static_cast<int>(v.location().line());
+  seen_kind        = v.kind();
+  seen_semantic    = v.semantic();
+  seen_mode        = v.detection_mode();
+  seen_terminating = v.is_terminating();
+  seen_comment     = v.comment();
+  seen_line        = static_cast<int>(v.location().line());
 }
 
 int pre_fn(int x) pre(x > 0) { return x; }
@@ -52,6 +54,7 @@ int main(int, char**) {
   assert(seen_kind == assertion_kind::pre);
   assert(seen_semantic == evaluation_semantic::observe);
   assert(seen_mode == detection_mode::predicate_false);
+  assert(!seen_terminating);
   // observe does not terminate, so we are still here.
 
   // Postcondition.

@@ -32,10 +32,10 @@ CONTRACTS_TEST_HANDLER() {
 
 int main(int, char**) {
   std::set_terminate([] { std::_Exit(3); });
-  std::signal(SIGABRT, [](int) { std::_Exit(calls == 1 && seen_semantic == CXA_ES_ENFORCE ? 0 : 2); });
+  std::signal(SIGABRT, [](int) { std::_Exit(calls == 1 && seen_semantic == __cxa_es_enforce ? 0 : 2); });
 
   BasicBlock block = make_basic_block("file.cpp", "f", 1, 1, "x > 0");
-  KindBlock kinds  = make_kind_block(CXA_AK_ASSERT, CXA_ES_ENFORCE, CXA_DM_PREDICATE_FALSE, block.get());
+  KindBlock kinds  = make_kind_block(__cxa_ak_assert, __cxa_es_enforce, __cxa_dm_predicate_false, block.get());
   __cxa_contract_violation_noexcept(kinds.data());
   // Not [[noreturn]]: the semantic is in the chain.
   std::_Exit(1);

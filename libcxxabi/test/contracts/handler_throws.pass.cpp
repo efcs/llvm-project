@@ -42,9 +42,12 @@ int main(int, char**) {
   assert(caught(__cxa_contract_violation_pre_observe_pf) == 1);
   assert(caught(__cxa_contract_violation_post_enforce_pf) == 2);
   assert(caught(__cxa_contract_violation_assert_enforce_ex) == 3);
-  assert(caught([](void* data) {
+  assert(caught([](const void* data) {
            KindBlock kinds = make_kind_block(
-               CXA_AK_PRE, CXA_ES_ENFORCE, CXA_DM_PREDICATE_FALSE, static_cast<const __cxa_contract_data_block*>(data));
+               __cxa_ak_pre,
+               __cxa_es_enforce,
+               __cxa_dm_predicate_false,
+               static_cast<const __cxa_contract_data_block*>(data));
            __cxa_contract_violation(kinds.data());
          }) == 4);
   return 0;

@@ -14,11 +14,9 @@
 // provides when libc++ is built on it, and libc++ otherwise (see the end of
 // this file).
 
-#include "../include/contracts"
 #include <__config>
 #include <__contracts/abi.h>
-#include <cstdlib>
-#include <exception>
+#include <contracts>
 
 using namespace std::contracts;
 using namespace __cxxabiv1;

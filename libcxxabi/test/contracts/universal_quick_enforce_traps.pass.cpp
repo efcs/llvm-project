@@ -25,10 +25,12 @@ CONTRACTS_TEST_HANDLER() { ++calls; }
 int main(int, char**) {
   std::signal(SIGABRT, [](int) { std::_Exit(2); });
   std::signal(SIGILL, [](int) { std::_Exit(calls == 0 ? 0 : 3); });
+#ifdef SIGTRAP
   std::signal(SIGTRAP, [](int) { std::_Exit(calls == 0 ? 0 : 3); });
+#endif
 
   BasicBlock block = make_basic_block("file.cpp", "f", 1, 1, "x > 0");
-  KindBlock kinds  = make_kind_block(CXA_AK_PRE, CXA_ES_QUICK_ENFORCE, CXA_DM_PREDICATE_FALSE, block.get());
+  KindBlock kinds  = make_kind_block(__cxa_ak_pre, __cxa_es_quick_enforce, __cxa_dm_predicate_false, block.get());
   __cxa_contract_violation(kinds.data());
   std::_Exit(1);
 }

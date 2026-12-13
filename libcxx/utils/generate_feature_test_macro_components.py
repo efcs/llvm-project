@@ -625,10 +625,12 @@ feature_test_macros = [
             "headers": ["contracts"],
             "test_suite_guard": "defined(__cpp_contracts)",
             "libcxx_guard": "defined(__cpp_contracts)",
-            # P4451 (-fcontracts-p4451): P4451R2's wording gives 202611,
-            # used as is (not a private date), keyed on the compiler's
-            # vendor macro.
-            "raised": ("defined(__clang_contracts_p4451)", 202611),
+            # P4451R2: 202611L when P4451 is enabled (Clang's vendor macro or
+            # non-Clang compilers reporting __cpp_contracts >= 202611L).
+            "raised": (
+                "defined(__clang_contracts_p4451) || (!defined(__clang__) && __cpp_contracts >= 202611L)",
+                202611,
+            ),
         },
         {
             "name": "__cpp_lib_copyable_function",

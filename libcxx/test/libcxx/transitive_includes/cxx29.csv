@@ -60,7 +60,6 @@ bitset string
 bitset string_view
 bitset tuple
 bitset version
-cassert version
 ccomplex bitset
 ccomplex cctype
 ccomplex cerrno
@@ -193,9 +192,7 @@ condition_variable limits
 condition_variable ratio
 condition_variable typeinfo
 condition_variable version
-contracts cstddef
 contracts cstdint
-contracts initializer_list
 contracts source_location
 contracts version
 coroutine compare

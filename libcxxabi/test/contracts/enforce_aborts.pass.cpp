@@ -34,8 +34,8 @@ CONTRACTS_TEST_HANDLER() {
 }
 
 void on_abort(int) {
-  bool ok = calls == 1 && seen_kind == CXA_AK_POST && seen_semantic == CXA_ES_ENFORCE &&
-            seen_mode == CXA_DM_EVALUATION_EXCEPTION;
+  bool ok = calls == 1 && seen_kind == __cxa_ak_post && seen_semantic == __cxa_es_enforce &&
+            seen_mode == __cxa_dm_evaluation_exception;
   std::_Exit(ok ? 0 : 2);
 }
 
